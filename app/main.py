@@ -1,9 +1,14 @@
-"""FastAPI 入口。
+"""FastAPI 入口：AI 新闻服务（daily-brief 的独立生成端）。
 
 约定：
 - 所有响应走统一信封 {code, message, data}；
 - HTTP 状态码 == envelope.code（4xx 不可重试 / 5xx 可重试）；
 - 任何异常都不外泄内部细节与密钥。
+
+对外只有三组路由：
+    /health            探活（免鉴权）
+    /metrics           进程内指标 + 告警规则状态（X-AI-Key）
+    /v1/{score,compose,qa,layout}   四个任务接口（X-AI-Key）
 """
 
 import asyncio
@@ -14,11 +19,11 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app import __version__
-from app.api import complete, health
+from app.api import health, tasks
 from app.api import metrics as metrics_api
-from app.chains.orchestrator import Orchestrator
 from app.core.alerting import AlertManager
 from app.core.envelope import ErrorCode, fail
 from app.core.errors import AIServiceError
@@ -42,9 +47,8 @@ async def lifespan(app: FastAPI):
     app.state.prompt_store = PromptStoreService(
         create_backend(settings), ttl_seconds=settings.prompt_store_cache_ttl
     )
-    app.state.orchestrator = Orchestrator(settings, app.state.prompt_store)
 
-    # 告警（P4.4）：进程内评估 + 日志/webhook 双通道投递，规则见 04-部署运维接入说明 §8.3
+    # 告警：进程内评估 + 日志/webhook 双通道投递
     app.state.alerts = AlertManager(settings)
     alert_task: asyncio.Task[None] | None = None
     if settings.alert_enabled:
@@ -83,8 +87,8 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="teyvat-ai",
-    description="AI 派蒙服务（LangChain + DeepSeek）",
+    title="teyvat-ai · 每日新闻生成服务",
+    description="无状态结构化生成器（LangChain + OpenAI 兼容端点），服务对象是 daily-brief",
     version=__version__,
     lifespan=lifespan,
     docs_url=None,  # 不对外暴露文档
@@ -99,7 +103,21 @@ app = FastAPI(
 async def _handle_ai_error(_request: Request, exc: AIServiceError) -> JSONResponse:
     _log.warning("request.failed", code=exc.code, message=exc.message)
     record_ai_error(exc.code)
-    return JSONResponse(status_code=exc.code, content=fail(exc.code, exc.message))
+    payload = fail(exc.code, exc.message)
+    # 结构化输出失败时把模型原文一并给出（`ai/02` §6：50000 + data.raw），
+    # 业务服可以留档人工看，但正常路径不会走到这里。
+    raw = getattr(exc, "raw", None)
+    if raw:
+        payload["data"] = {"raw": raw}
+    return JSONResponse(status_code=exc.code, content=payload)
+
+
+@app.exception_handler(StarletteHTTPException)
+async def _handle_http_error(_request: Request, exc: StarletteHTTPException) -> JSONResponse:
+    """404 / 405 也要走统一信封：否则调用方拿不到 code，可能把错误当成功。"""
+    detail = exc.detail if isinstance(exc.detail, str) and exc.detail else "请求无法处理"
+    message = "接口不存在" if exc.status_code == 404 else detail
+    return JSONResponse(status_code=exc.status_code, content=fail(exc.status_code, message))
 
 
 @app.exception_handler(RequestValidationError)
@@ -116,7 +134,7 @@ async def _handle_validation_error(_request: Request, exc: RequestValidationErro
 
 @app.exception_handler(Exception)
 async def _handle_unexpected(_request: Request, exc: Exception) -> JSONResponse:
-    # 兜底：绝不把原始异常返回给主服务
+    # 兜底：绝不把原始异常返回给业务服
     _log.errorw("request.unhandled", error=str(exc), error_type=type(exc).__name__)
     return JSONResponse(
         status_code=ErrorCode.INTERNAL,
@@ -133,7 +151,6 @@ async def _record_http_metrics(_request: Request, call_next: Any) -> Any:
     try:
         response = await call_next(_request)
     except Exception:
-        # 极端情况：异常没被上面三个处理器兜住 → 仍算一次 5xx，然后照常抛出
         record_request(500)
         raise
     record_request(response.status_code)
@@ -143,7 +160,7 @@ async def _record_http_metrics(_request: Request, call_next: Any) -> Any:
 # ---------------------------------------------------------------- 路由
 
 app.include_router(health.router)
-app.include_router(complete.router)
+app.include_router(tasks.router)
 app.include_router(metrics_api.router)
 
 _settings = get_settings()

@@ -1,15 +1,27 @@
 """纯函数单元测试：不启动服务、不访问网络。"""
 
+import pytest
 from langchain_core.messages import AIMessage
 
-from app.chains.context_render import render_context
-from app.chains.orchestrator import _extract_usage
-from app.chains.routing import decide_profile
+from app.chains.layout import FOOTER, FOOTER_SHORT, run_layout
+from app.chains.qa import _apply_rules as qa_apply_rules
+from app.chains.score import _apply_rules as score_apply_rules
 from app.core.envelope import ErrorCode, fail, ok
-from app.core.tokens import estimate_text_tokens
+from app.llm.invoke import extract_usage
 from app.llm.profiles import PROFILES
-from app.schemas.chat import CompleteRequest
-from app.schemas.context import RequestContext
+from app.llm.structured import parse_json_object
+from app.schemas.news import (
+    LayoutInputItem,
+    LayoutRequest,
+    QaEvidence,
+    QaItem,
+    QaModelOutput,
+    QaRequest,
+    ScoreArticle,
+    ScoreModelOutput,
+    ScoreRequest,
+    normalize_key,
+)
 
 
 def test_envelope_shape():
@@ -21,56 +33,17 @@ def test_envelope_shape():
     }
 
 
-def test_profiles_contract():
-    # 思考模式下不发送 temperature（发了也无效，容易误导）
-    assert PROFILES["analysis"].thinking is True
-    assert PROFILES["analysis"].temperature is None
-    assert PROFILES["analysis"].thinking_param["type"] == "enabled"
-
-    # 闲聊必须关闭思考，否则语气调不了
-    assert PROFILES["chat"].thinking is False
-    assert PROFILES["chat"].temperature is not None
-    assert PROFILES["chat"].thinking_param == {"type": "disabled"}
-
-
-def test_routing_prefers_explicit_profile():
-    req = CompleteRequest(prompt="胡桃圣遗物怎么选", options={"profile": "chat"})
-    assert decide_profile(req).name == "chat"
-
-
-def test_routing_promotes_analysis_intent():
-    req = CompleteRequest(prompt="胡桃的圣遗物词条怎么选比较好？")
-    assert decide_profile(req).name == "analysis"
-
-
-def test_routing_keeps_casual_chat():
-    req = CompleteRequest(prompt="你好呀派蒙")
-    assert decide_profile(req).name == "chat"
-
-
-def test_routing_promotes_on_colloquial_improvement_wording():
-    """口语化的养成诉求也要升档——纯术语规则会漏掉这类问法。"""
-    for prompt in [
-        "我的胡桃现在这样还需要提升什么？",
-        "帮我看看我这队还能怎么优化",
-        "接下来应该优先练哪个角色",
-        "这套阵容怎么配比较好",
-    ]:
-        assert decide_profile(CompleteRequest(prompt=prompt)).name == "analysis", prompt
-
-
-def test_routing_stays_chat_for_plain_questions():
-    for prompt in ["派蒙你好呀", "今天天气真好", "你最喜欢吃什么"]:
-        assert decide_profile(CompleteRequest(prompt=prompt)).name == "chat", prompt
-
-
-def test_routing_respects_explicit_thinking():
-    req = CompleteRequest(prompt="你好", options={"thinking": True})
-    assert decide_profile(req).name == "analysis"
+def test_profiles_are_the_four_task_stages():
+    assert set(PROFILES) == {"score", "write", "qa", "layout"}
+    # 四站都输出 JSON：一律关闭思考，避免模型在 JSON 前后夹解释性文字
+    for profile in PROFILES.values():
+        assert profile.thinking is False
+        assert profile.thinking_param == {"type": "disabled"}
+        assert profile.temperature is not None
 
 
 def test_usage_extraction_from_raw_metadata():
-    msg = AIMessage(
+    message = AIMessage(
         content="hi",
         response_metadata={
             "token_usage": {
@@ -82,14 +55,14 @@ def test_usage_extraction_from_raw_metadata():
             }
         },
     )
-    usage = _extract_usage(msg)
+    usage = extract_usage(message)
     assert (usage.input, usage.output, usage.total) == (812, 233, 1045)
     assert usage.cached == 700
     assert usage.reasoning == 120
 
 
 def test_usage_extraction_from_usage_metadata():
-    msg = AIMessage(
+    message = AIMessage(
         content="hi",
         usage_metadata={
             "input_tokens": 10,
@@ -98,63 +71,242 @@ def test_usage_extraction_from_usage_metadata():
             "input_token_details": {"cache_read": 8},
         },
     )
-    usage = _extract_usage(msg)
+    usage = extract_usage(message)
     assert (usage.input, usage.output, usage.total, usage.cached) == (10, 5, 15, 8)
 
 
-def test_render_context_renders_player_profile():
-    ctx = RequestContext(
-        **{
-            "goal": "深境螺旋 12 层",
-            "player": {
-                "uid": "100000001",
-                "level": 58,
-                "characters": [
-                    {
-                        "name": "胡桃",
-                        "level": 90,
-                        "constellation": 1,
-                        "talents": {"normal": 9, "skill": 9, "burst": 8},
-                        "weapon": {"name": "护摩之杖", "refine": 1, "level": 90},
-                        "artifacts": [{"set": "炽烈的炎之魔女", "count": 4}],
-                    }
-                ],
-            },
+def test_parse_json_object_tolerates_fence_and_prose():
+    assert parse_json_object('```json\n{"a": 1}\n```') == {"a": 1}
+    assert parse_json_object('好的，结果如下：{"a": 2} 以上。') == {"a": 2}
+
+
+def test_parse_json_object_rejects_non_object():
+    with pytest.raises(ValueError):
+        parse_json_object("[1, 2, 3]")
+    with pytest.raises(ValueError):
+        parse_json_object("完全不是 JSON")
+
+
+def test_normalize_key_ignores_punctuation_and_case():
+    assert normalize_key("OpenAI 发布 GPT-5！") == normalize_key("openai发布gpt5")
+
+
+# ---------------------------------------------------------------- score 规则
+
+
+def _score_request() -> ScoreRequest:
+    return ScoreRequest(
+        requestId="t-1",
+        domain="ai-infra",
+        date="2026-12-01",
+        poolSize=2,
+        articles=[
+            ScoreArticle(articleId=1001, title="A"),
+            ScoreArticle(articleId=1002, title="B"),
+            ScoreArticle(articleId=1003, title="C"),
+        ],
+    )
+
+
+def test_score_rules_drop_bogus_id_and_out_of_range_score():
+    output = ScoreModelOutput.model_validate(
+        {
+            "candidates": [
+                {"articleId": 1001, "score": 80, "keyFact": "上下文 1M"},
+                {"articleId": 9999, "score": 70, "keyFact": "编造的 id"},
+                {"articleId": 1002, "score": 150, "keyFact": "分数越界"},
+                {"articleId": 1003, "score": 60},
+            ],
+            "dropped": [],
         }
     )
-    text = render_context(ctx, budget_tokens=1500)
-    assert "深境螺旋 12 层" in text
-    assert "胡桃 Lv.90 命座1 天赋普攻9/战技9/爆发8" in text
-    assert "护摩之杖 精1 Lv.90" in text
-    assert "炽烈的炎之魔女×4" in text
+    candidates, dropped = score_apply_rules(_score_request(), output)
+
+    assert [item.articleId for item in candidates] == [1001]
+    reasons = {item.articleId: item.reason for item in dropped}
+    assert "不在请求内" in reasons[9999]
+    assert "score 越界" in reasons[1002]
+    assert "keyFact 为空" in reasons[1003]
 
 
-def test_render_context_respects_budget_by_dropping_whole_characters():
-    chars = [{"name": f"角色{i}", "level": 90} for i in range(200)]
-    ctx = RequestContext(**{"player": {"characters": chars}})
-    text = render_context(ctx, budget_tokens=200)
+def test_score_rules_dedupe_same_event_and_truncate_to_pool():
+    output = ScoreModelOutput.model_validate(
+        {
+            "candidates": [
+                {"articleId": 1001, "score": 70, "keyFact": "GPT-5 发布，定价下调"},
+                {"articleId": 1002, "score": 88, "keyFact": "GPT5 发布 定价下调！"},
+                {"articleId": 1003, "score": 50, "keyFact": "另一件事"},
+            ]
+        }
+    )
+    candidates, dropped = score_apply_rules(_score_request(), output)
 
-    assert "角色：" in text
-    assert "已省略" in text          # 明确告知模型有角色被省略
-    assert "（已截断）" not in text   # 不允许退化成字符级截断（会留下残缺条目）
-    assert "角色199" not in text      # 末尾角色被整条丢弃
-    # 真正的约束是 token 预算，不是字符数（中文约 1 token/字，ASCII 约 1 token/4 字）
-    assert estimate_text_tokens(text) <= 200
-
-
-def test_render_context_keeps_all_characters_when_budget_is_enough():
-    chars = [{"name": "胡桃", "level": 90, "constellation": 1}]
-    ctx = RequestContext(**{"player": {"characters": chars}})
-    text = render_context(ctx, budget_tokens=1500)
-
-    assert "已省略" not in text
-    assert "胡桃 Lv.90 命座1" in text
+    # 同事件只留高分者，且总数不超过 poolSize
+    assert [item.articleId for item in candidates] == [1002, 1003]
+    assert all(item.articleId != 1001 for item in candidates)
+    assert any(item.articleId == 1001 for item in dropped)
 
 
-def test_render_context_falls_back_to_truncation_when_header_alone_overflows():
-    ctx = RequestContext(**{"player": {"nickname": "很长的昵称" * 100, "characters": []}})
-    text = render_context(ctx, budget_tokens=20)
+# ---------------------------------------------------------------- qa 规则
 
-    # 已经没有角色可丢，只能字符级截断兜底
-    assert text.endswith("（已截断）")
-    assert len(text) < 200
+
+def _qa_request() -> QaRequest:
+    return QaRequest(
+        requestId="t-2",
+        items=[
+            QaItem(
+                itemRank=1,
+                headline="增长 40%",
+                fact="本季增长 40%",
+                evidenceCandidates=[
+                    QaEvidence(evidenceId="e-1", text="财报显示，本季度同比增长 30%。")
+                ],
+            )
+        ],
+    )
+
+
+def test_qa_downgrades_block_without_verbatim_quote():
+    output = QaModelOutput.model_validate(
+        {
+            "issues": [
+                {
+                    "itemRank": 1,
+                    "severity": "block",
+                    "kind": "fact",
+                    "message": "数字对不上",
+                    "evidenceId": "e-1",
+                    "quote": "同比增长 40%",  # 证据里没有这句
+                }
+            ]
+        }
+    )
+    issues = qa_apply_rules(_qa_request(), output)
+
+    assert len(issues) == 1
+    assert issues[0].severity == "warn"
+    assert issues[0].downgradedFrom == "block"
+
+
+def test_qa_keeps_block_with_verbatim_quote():
+    output = QaModelOutput.model_validate(
+        {
+            "issues": [
+                {
+                    "itemRank": 1,
+                    "severity": "block",
+                    "kind": "fact",
+                    "message": "原文为 30%",
+                    "evidenceId": "e-1",
+                    "quote": "同比增长 30%",
+                }
+            ]
+        }
+    )
+    issues = qa_apply_rules(_qa_request(), output)
+
+    assert issues[0].severity == "block"
+    assert issues[0].downgradedFrom is None
+
+
+def test_qa_forces_style_issues_to_info_and_caps_three_per_item():
+    many = [
+        {"itemRank": 1, "severity": "block", "kind": "style", "message": f"文风问题{i}"}
+        for i in range(5)
+    ]
+    issues = qa_apply_rules(_qa_request(), QaModelOutput.model_validate({"issues": many}))
+
+    assert len(issues) == 3  # 一条最多 3 个
+    assert all(issue.severity == "info" for issue in issues)  # 文风只能是 info
+
+
+def test_qa_drops_issues_with_unknown_item_rank():
+    output = QaModelOutput.model_validate(
+        {"issues": [{"itemRank": 99, "severity": "warn", "message": "定位不到"}]}
+    )
+    assert qa_apply_rules(_qa_request(), output) == []
+
+
+# ---------------------------------------------------------------- layout
+
+
+def test_layout_groups_by_domain_and_orders_by_rank():
+    req = LayoutRequest(
+        requestId="t-3",
+        date="2026-12-01",
+        title="12月1日 每日新闻",
+        quote="把注意力放在能改变结果的事上",
+        items=[
+            LayoutInputItem(rank=2, domain="hardware", headline="H2", fact="2 纳秒"),
+            LayoutInputItem(rank=1, domain="ai-infra", headline="H1", fact="1 万卡"),
+            LayoutInputItem(rank=3, domain="ai-infra", headline="H3", fact="30%"),
+        ],
+        domainLabels={"ai-infra": "AI 基建"},
+    )
+    data = run_layout(req)
+
+    assert [section.domain for section in data.sections] == ["ai-infra", "hardware"]
+    assert data.sections[0].label == "AI 基建"
+    assert data.sections[0].items[0].rank == 1
+    assert data.sections[0].items[1].rank == 3
+    assert data.sections[1].label == "hardware"  # 没给中文名就回落到 key
+    assert data.footer == FOOTER
+
+
+def test_layout_marks_short_version():
+    req = LayoutRequest(
+        requestId="t-4",
+        date="2026-12-01",
+        title="短版",
+        items=[LayoutInputItem(rank=1, domain="ai-infra", headline="H", fact="1%")],
+        shortVersion=True,
+    )
+    data = run_layout(req)
+    assert data.shortVersion is True
+    assert data.footer == FOOTER_SHORT
+
+
+# ---------------------------------------------------------------- compose 规则
+
+
+def test_compose_marks_violations_without_rewriting():
+    """超限只标 violations，不截断、不改写；编造的 articleId 直接丢。"""
+    from app.chains.compose import _to_items
+    from app.schemas.news import ComposeCandidate, ComposeEditorOutput, ComposeRequest, ComposeStyle
+
+    req = ComposeRequest(
+        requestId="t-5",
+        date="2026-12-01",
+        profile={
+            "domains": {"ai-infra": 2},
+            "density": "standard",
+            "tone": "neutral",
+            "wantWhy": True,
+        },
+        candidates=[
+            ComposeCandidate(
+                articleId=1001, domain="ai-infra", score=86, keyFact="上下文 1M", title="A"
+            ),
+            ComposeCandidate(articleId=1002, domain="ai-infra", score=70, keyFact="B", title="B"),
+        ],
+    )
+    output = ComposeEditorOutput.model_validate(
+        {
+            "items": [
+                {
+                    "articleId": 1001,
+                    "headline": "这是一个故意写得非常长的标题用来触发字数上限规则",
+                    "fact": "没有数字",
+                },
+                {"articleId": 9999, "headline": "编造", "fact": "10%"},
+                {"articleId": 1002, "headline": "合规标题", "fact": "增长 30%"},
+            ]
+        }
+    )
+    items, violations = _to_items(req, output, ComposeStyle(maxHeadlineChars=10, maxFactChars=20))
+
+    assert [item.articleId for item in items] == [1001, 1002]  # 9999 被丢
+    assert [item.rank for item in items] == [1, 2]
+    assert len(violations) == 1
+    assert any("headline" in problem for problem in items[0].violations)
+    assert any("数字" in problem for problem in items[0].violations)

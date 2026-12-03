@@ -2,13 +2,13 @@
 
 from fastapi import Request
 
-from app.chains.orchestrator import Orchestrator
 from app.core.settings import Settings
-
-
-def get_orchestrator(request: Request) -> Orchestrator:
-    return request.app.state.orchestrator
+from app.store.prompt_store import PromptStoreService
 
 
 def get_app_settings(request: Request) -> Settings:
     return request.app.state.settings
+
+
+def get_prompt_store(request: Request) -> PromptStoreService:
+    return request.app.state.prompt_store

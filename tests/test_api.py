@@ -1,5 +1,6 @@
-"""接口层测试：鉴权、信封、入参校验、编排链路（LLM 被 mock）。"""
+"""接口层测试：鉴权、信封、契约收紧、四站链路（LLM 被 mock，不花上游额度）。"""
 
+import json
 from typing import Any
 
 import pytest
@@ -11,142 +12,290 @@ from app.main import app
 HEADERS = {"X-AI-Key": "test-key"}
 
 
+class FakeLLM:
+    """按预设序列吐 JSON；用完继续返回 `{}`（用于验证"结构不对就报错"）。"""
+
+    model_name = "fake-model"
+
+    def __init__(self, payloads: list[str]) -> None:
+        self._payloads = list(payloads)
+        self.calls = 0
+
+    async def ainvoke(self, messages: Any) -> AIMessage:
+        self.calls += 1
+        text = self._payloads.pop(0) if self._payloads else "{}"
+        return AIMessage(
+            content=text,
+            response_metadata={
+                "token_usage": {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 20,
+                    "total_tokens": 120,
+                    "prompt_cache_hit_tokens": 80,
+                }
+            },
+        )
+
+
 @pytest.fixture
 def client():
     with TestClient(app) as c:
         yield c
 
 
-@pytest.fixture
-def fake_llm(monkeypatch):
-    """替换 LLM 工厂，记录被选中的档位，避免真实调用上游。"""
-
-    captured: dict[str, Any] = {}
-
-    class FakeLLM:
-        model_name = "deepseek-flash"
-
-        async def ainvoke(self, messages):
-            captured["messages"] = messages
-            return AIMessage(
-                content="派蒙来啦！",
-                response_metadata={
-                    "token_usage": {
-                        "prompt_tokens": 100,
-                        "completion_tokens": 20,
-                        "total_tokens": 120,
-                        "prompt_cache_hit_tokens": 80,
-                    }
-                },
-            )
-
-        async def astream(self, messages):  # pragma: no cover - 流式单测另行补充
-            yield AIMessage(content="派蒙")
-            yield AIMessage(content="来啦！")
-
-    def fake_build_llm(settings, profile, **kwargs):
-        captured["profile"] = profile.name
-        captured["streaming"] = kwargs.get("streaming")
-        return FakeLLM()
-
-    monkeypatch.setattr("app.chains.orchestrator.build_llm", fake_build_llm)
-    return captured
+def _patch(monkeypatch, module: str, payloads: list[Any]) -> None:
+    """dict 会被序列化成 JSON；str 原样吐出（用来构造"非 JSON"的坏响应）。"""
+    texts = [
+        item if isinstance(item, str) else json.dumps(item, ensure_ascii=False)
+        for item in payloads
+    ]
+    monkeypatch.setattr(f"{module}.build_llm", lambda settings, profile, **kwargs: FakeLLM(texts))
 
 
-def test_health_is_public(client):
+# ---------------------------------------------------------------- 基础
+
+
+def test_health_is_public_and_hides_keys(client):
     resp = client.get("/health")
     assert resp.status_code == 200
     body = resp.json()
     assert body["code"] == 0
     assert body["data"]["status"] == "up"
-    assert "key" not in str(body).lower()  # 不泄漏任何密钥字段
+    assert "test-key" not in json.dumps(body)  # 不泄漏任何密钥
+    assert "score" in body["data"]["extras"]["profiles"]
 
 
 def test_missing_key_rejected(client):
-    resp = client.post("/v1/complete", json={"prompt": "你好"})
+    resp = client.post("/v1/score", json={})
     assert resp.status_code == 401
     assert resp.json() == {"code": 401, "message": "缺少 X-AI-Key", "data": None}
 
 
 def test_wrong_key_rejected(client):
-    resp = client.post("/v1/complete", json={"prompt": "你好"}, headers={"X-AI-Key": "bad"})
+    resp = client.post("/v1/score", json={}, headers={"X-AI-Key": "bad"})
     assert resp.status_code == 401
-    assert resp.json()["code"] == 401
 
 
-def test_invalid_body_returns_400_envelope(client):
-    resp = client.post("/v1/complete", json={}, headers=HEADERS)
+def test_missing_body_returns_400_envelope(client):
+    resp = client.post("/v1/score", json={}, headers=HEADERS)
     assert resp.status_code == 400
     assert resp.json()["code"] == 400
 
 
-def test_history_role_restricted_to_user_assistant(client):
+def test_extra_field_is_rejected(client):
+    """契约收紧：多传字段直接 400（`ai/01` §4.3）。"""
     resp = client.post(
-        "/v1/complete",
-        json={"prompt": "你好", "history": [{"role": "system", "content": "越权"}]},
+        "/v1/layout",
+        json={
+            "requestId": "t",
+            "date": "2026-12-01",
+            "title": "x",
+            "items": [{"rank": 1, "domain": "d", "headline": "h", "fact": "1%"}],
+            "unexpected": "多传的字段",
+        },
         headers=HEADERS,
     )
     assert resp.status_code == 400
 
 
-def test_complete_success_envelope(client, fake_llm):
+# ---------------------------------------------------------------- score
+
+
+def _score_body() -> dict:
+    return {
+        "requestId": "r-1",
+        "domain": "ai-infra",
+        "date": "2026-12-01",
+        "poolSize": 2,
+        "articles": [
+            {"articleId": 1001, "title": "上下文涨到 1M", "excerpt": "官方博客"},
+            {"articleId": 1002, "title": "另一条"},
+        ],
+    }
+
+
+def test_score_success_envelope(client, monkeypatch):
+    _patch(
+        monkeypatch,
+        "app.chains.score",
+        [
+            {
+                "candidates": [
+                    {"articleId": 1001, "score": 86, "keyFact": "上下文 1M", "reason": "官方一手"},
+                    {"articleId": 7777, "score": 90, "keyFact": "编造的 id"},
+                ],
+                "dropped": [{"articleId": 1002, "reason": "与 1001 同一事件"}],
+            }
+        ],
+    )
+    resp = client.post("/v1/score", json=_score_body(), headers=HEADERS)
+    assert resp.status_code == 200
+
+    body = resp.json()
+    assert body["code"] == 0
+    data = body["data"]
+    assert data["model"] == "fake-model"
+    assert [item["articleId"] for item in data["candidates"]] == [1001]
+    assert data["dropped"] == [{"articleId": 1002, "reason": "与 1001 同一事件"}]
+    assert data["droppedByRule"][0]["articleId"] == 7777
+    assert data["tokens"]["cached"] == 80
+
+
+def test_score_reports_raw_when_model_output_is_not_json(client, monkeypatch):
+    # 两次都给出非 JSON：重试 1 次后仍失败 → 50000 + data.raw（`ai/02` §6）
+    _patch(monkeypatch, "app.chains.score", ["这不是 JSON", "还不是 JSON"])
+    resp = client.post("/v1/score", json=_score_body(), headers=HEADERS)
+
+    assert resp.status_code == 500
+    body = resp.json()
+    assert body["code"] == 500
+    assert body["data"]["raw"] == "还不是 JSON"
+
+
+# ---------------------------------------------------------------- compose
+
+
+def _compose_body() -> dict:
+    return {
+        "requestId": "r-2",
+        "date": "2026-12-01",
+        "profile": {
+            "domains": {"ai-infra": 1},
+            "density": "standard",
+            "tone": "neutral",
+            "wantWhy": True,
+        },
+        "candidates": [
+            {
+                "articleId": 1001,
+                "domain": "ai-infra",
+                "score": 86,
+                "keyFact": "上下文 1M",
+                "title": "上下文涨到 1M",
+                "source": "官方博客",
+            }
+        ],
+    }
+
+
+def test_compose_uses_pm_constraints_then_editor(client, monkeypatch):
+    _patch(
+        monkeypatch,
+        "app.chains.compose",
+        [
+            {
+                "quota": 1,
+                "style": {
+                    "maxHeadlineChars": 20,
+                    "maxFactChars": 40,
+                    "mustContainNumber": True,
+                },
+            },
+            {
+                "title": "12月1日 每日新闻",
+                "quote": "看清变化再动手",
+                "items": [
+                    {
+                        "articleId": 1001,
+                        "rank": 1,
+                        "domain": "ai-infra",
+                        "headline": "上下文涨到 100 万",
+                        "fact": "即日生效，定价下调 30%",
+                        "why": "长文档成本更低",
+                    }
+                ],
+            },
+        ],
+    )
+    resp = client.post("/v1/compose", json=_compose_body(), headers=HEADERS)
+    assert resp.status_code == 200
+
+    data = resp.json()["data"]
+    assert data["constraints"]["maxHeadlineChars"] == 20
+    assert data["title"] == "12月1日 每日新闻"
+    assert len(data["items"]) == 1
+    assert data["items"][0]["rank"] == 1
+    # 完全合规：不触发重写
+    assert data["violations"] == []
+    assert data["rewrites"] == 0
+    assert data["tokens"]["total"] == 240  # 两次调用的用量相加
+
+
+# ---------------------------------------------------------------- qa
+
+
+def _qa_body() -> dict:
+    return {
+        "requestId": "r-3",
+        "items": [
+            {
+                "itemRank": 1,
+                "headline": "增长 40%",
+                "fact": "本季增长 40%",
+                "evidenceCandidates": [{"evidenceId": "e-1", "text": "本季度同比增长 30%。"}],
+            }
+        ],
+    }
+
+
+def test_qa_keeps_evidence_backed_block(client, monkeypatch):
+    _patch(
+        monkeypatch,
+        "app.chains.qa",
+        [
+            {
+                "issues": [
+                    {
+                        "itemRank": 1,
+                        "severity": "block",
+                        "kind": "fact",
+                        "message": "原文为 30%",
+                        "evidenceId": "e-1",
+                        "quote": "同比增长 30%",
+                    }
+                ]
+            }
+        ],
+    )
+    resp = client.post("/v1/qa", json=_qa_body(), headers=HEADERS)
+    assert resp.status_code == 200
+
+    issues = resp.json()["data"]["issues"]
+    assert len(issues) == 1
+    assert issues[0]["severity"] == "block"
+    assert issues[0]["evidenceId"] == "e-1"
+
+
+# ---------------------------------------------------------------- layout
+
+
+def test_layout_is_pure_template(client):
+    """排版不调模型：即使不给 LLM，也必须成功。"""
     resp = client.post(
-        "/v1/complete",
+        "/v1/layout",
         json={
-            "system": "补充指令",
-            "history": [{"role": "user", "content": "胡桃怎么玩？"}],
-            "prompt": "那圣遗物呢",
-            "options": {"profile": "chat"},
+            "requestId": "r-4",
+            "date": "2026-12-01",
+            "title": "12月1日 每日新闻",
+            "quote": "看清变化再动手",
+            "items": [
+                {
+                    "rank": 1,
+                    "domain": "ai-infra",
+                    "headline": "H1",
+                    "fact": "30%",
+                    "source": "官方",
+                },
+                {"rank": 2, "domain": "hardware", "headline": "H2", "fact": "2 纳秒"},
+            ],
+            "domainLabels": {"ai-infra": "AI 基建", "hardware": "硬件"},
+            "shortVersion": False,
         },
         headers=HEADERS,
     )
     assert resp.status_code == 200
-    body = resp.json()
-    assert body["code"] == 0
 
-    data = body["data"]
-    assert data["reply"] == "派蒙来啦！"
-    assert data["model"] == "deepseek-flash"
-    assert data["tokens"] == {
-        "input": 100,
-        "output": 20,
-        "total": 120,
-        "cached": 80,
-        "reasoning": 0,
-    }
-    assert data["finishReason"] == "stop"
-    assert isinstance(data["elapsedMs"], int)
-    assert fake_llm["profile"] == "chat"
-
-    # system 中必须已注入派蒙人格（来自提示词来源，而非硬编码在业务代码里）
-    system_text = fake_llm["messages"][0].content
-    assert "派蒙" in system_text
-    assert "补充指令" in system_text
-
-
-def test_analysis_keyword_promotes_profile(client, fake_llm):
-    resp = client.post(
-        "/v1/complete",
-        json={"prompt": "胡桃的圣遗物词条怎么选？"},
-        headers=HEADERS,
-    )
-    assert resp.status_code == 200
-    assert fake_llm["profile"] == "analysis"
-
-
-def test_oversized_prompt_rejected(client):
-    resp = client.post("/v1/complete", json={"prompt": "啊" * 5000}, headers=HEADERS)
-    assert resp.status_code == 400
-    assert "超长" in resp.json()["message"]
-
-
-def test_stream_returns_sse_events(client, fake_llm):
-    resp = client.post(
-        "/v1/complete/stream",
-        json={"prompt": "你好", "options": {"profile": "chat"}},
-        headers=HEADERS,
-    )
-    assert resp.status_code == 200
-    assert resp.headers["content-type"].startswith("text/event-stream")
-    assert "event: delta" in resp.text
-    assert "event: done" in resp.text
+    data = resp.json()["data"]
+    assert [section["label"] for section in data["sections"]] == ["AI 基建", "硬件"]
+    assert data["header"]["title"] == "12月1日 每日新闻"
+    assert data["shortVersion"] is False

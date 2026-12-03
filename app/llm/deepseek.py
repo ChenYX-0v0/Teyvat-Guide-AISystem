@@ -9,6 +9,7 @@
 """
 
 import inspect
+from dataclasses import replace
 from functools import lru_cache
 
 from langchain_openai import ChatOpenAI
@@ -31,6 +32,37 @@ _CANDIDATE_KWARGS = (
 
 
 _CORE_KEYS = ("model", "api_key", "base_url")
+
+
+def resolve_provider_style(settings: Settings) -> str:
+    """决定「思考开关」用哪种参数形态。
+
+    DeepSeek：`thinking: {type, reasoning_effort}`；
+    Qwen（阿里云 MaaS / DashScope 兼容模式）：`enable_thinking: bool`。
+    发错形态会被上游 400 或静默忽略，所以必须显式区分。
+    """
+    style = (settings.llm_provider_style or "auto").strip().lower()
+    if style and style != "auto":
+        return style
+
+    host = (settings.deepseek_base_url or "").lower()
+    model = (settings.llm_model or "").lower()
+    if any(key in host for key in ("dashscope", "qianwen", "maas")):
+        return "qwen"
+    if model.startswith("qwen"):
+        return "qwen"
+    if "deepseek" in host or model.startswith("deepseek"):
+        return "deepseek"
+    return "none"
+
+
+def thinking_extra(profile: Profile, style: str) -> dict:
+    """按供应商风格构造 extra_body；不支持的风格返回空 dict（不传该参数）。"""
+    if style == "deepseek":
+        return {"thinking": profile.thinking_param}
+    if style == "qwen":
+        return {"enable_thinking": profile.thinking}
+    return {}
 
 
 def _introspect_supported() -> set[str]:
@@ -81,8 +113,17 @@ def _build_cached(
     api_key: str,
     timeout: float,
     max_retries: int,
+    style: str,
+    thinking: bool,
+    reasoning_effort: str,
 ) -> ChatOpenAI:
-    profile = get_profile(profile_name)
+    # 缓存键必须带上思考状态：同一档位开/关会生成不同的 extra_body，
+    # 只按 profile_name 缓存会串味（第二次请求拿到第一次的实例）。
+    profile = replace(
+        get_profile(profile_name),
+        thinking=thinking,
+        reasoning_effort=reasoning_effort,
+    )
 
     kwargs: dict = {
         "model": model,
@@ -91,9 +132,11 @@ def _build_cached(
         "timeout": timeout,
         "max_retries": max_retries,
         "max_tokens": max_tokens,
-        "extra_body": {"thinking": profile.thinking_param},
         "stream_usage": streaming,
     }
+    extra = thinking_extra(profile, style)
+    if extra:
+        kwargs["extra_body"] = extra
     if temperature is not None:
         kwargs["temperature"] = temperature
 
@@ -138,4 +181,7 @@ def build_llm(
         settings.deepseek_api_key,
         settings.llm_timeout_seconds,
         settings.llm_max_retries,
+        resolve_provider_style(settings),
+        profile.thinking,
+        profile.reasoning_effort,
     )

@@ -1,19 +1,19 @@
-"""推理档位（profile）—— 替代旧设计的"多模型"路由。
+"""推理档位（profile）：四个任务站各一个档位。
 
-DeepSeek V4.1 Flash 只有**一个**模型 ID `deepseek-flash`，
-"是否推理"由请求参数控制：
+档位是「同一模型的不同参数形态」，不是多模型路由。四站全部输出 JSON，
+所以**统一关闭思考模式**：思考模式的输出更容易夹带解释性文字、破坏 JSON 可解析性，
+而结构化输出的收益不来自"想得更久"，来自"提示词与校验够硬"。
 
-    thinking: { type: "enabled" | "disabled",   # 默认 enabled
-                reasoning_effort: "none" | "low" | "high" | "max" }  # 默认 high
+如果将来实测某站（尤其 `qa`）开思考后 JSON 仍然稳定，再单独把该档位改成
+`thinking=True, temperature=None`，不要一次性全开。
 
-关键差异（决定档位怎么切）：
-- **思考模式下 `temperature` 完全无效** → 需要调语气（派蒙人设）的场景必须关闭思考；
-- **思考模式不支持 `tool_choice=required` / 指定具名工具** → 工具调用必须关闭思考；
-- 非思考模式下 `top_p` 被强制为 1.0，传入值被忽略；
-- `frequency_penalty` / `presence_penalty` 已不再支持，一律不发。
+    score   领域打分：低温度，短输出
+    write   成稿：中温度（要一点语言变化），长输出
+    qa      质检：极低温度（判事实不做创作）
+    layout  排版：不调模型，留着档位只为口径齐全
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 
 @dataclass(frozen=True)
@@ -34,55 +34,49 @@ class Profile:
 
 
 PROFILES: dict[str, Profile] = {
-    # 日常对话：语气可调，首字快，成本低
-    "chat": Profile(
-        name="chat",
-        thinking=False,
-        reasoning_effort="none",
-        temperature=0.85,
-        max_tokens=2048,
-        note="派蒙日常闲聊/答疑",
-    ),
-    # 养成分析 / 配队 / 词条收益：需要数值推理
-    "analysis": Profile(
-        name="analysis",
-        thinking=True,
-        reasoning_effort="high",
-        temperature=None,  # 思考模式下无效，显式不发
-        max_tokens=4096,
-        note="养成数据分析、配队建议",
-    ),
-    # 工具调用（P3 LangGraph）：思考模式不支持 required
-    "tool": Profile(
-        name="tool",
+    "score": Profile(
+        name="score",
         thinking=False,
         reasoning_effort="none",
         temperature=0.2,
         max_tokens=2048,
-        note="工具调用",
+        note="领域打分：排序 + 一句关键事实",
     ),
-    # 结构化输出（JSON Output）
-    "json": Profile(
-        name="json",
+    "write": Profile(
+        name="write",
+        thinking=False,
+        reasoning_effort="none",
+        temperature=0.7,
+        max_tokens=4096,
+        note="成稿：标题 / 金句 / 条目标题与事实",
+    ),
+    "qa": Profile(
+        name="qa",
         thinking=False,
         reasoning_effort="none",
         temperature=0.1,
         max_tokens=2048,
-        note="结构化输出",
+        note="质检：只判事实与合规，不改写",
     ),
-    # 无关问题判定（内部使用，见 shared-docs/05-AI使用边界设计（匿名·配额·内容治理）.md §3.2）：
-    # 关闭思考、温度 0、输出极短；**不放进对外 profile 枚举**，调用方无法主动指定。
-    "classify": Profile(
-        name="classify",
+    "layout": Profile(
+        name="layout",
         thinking=False,
         reasoning_effort="none",
         temperature=0.0,
-        max_tokens=16,
-        note="无关问题判定",
+        max_tokens=1024,
+        note="排版：当前纯模板，不调模型",
+    ),
+    "route": Profile(
+        name="route",
+        thinking=False,
+        reasoning_effort="none",
+        temperature=0.1,
+        max_tokens=800,
+        note="意图路由：判意图 + 抽槽位，输出短 JSON",
     ),
 }
 
-DEFAULT_PROFILE = "chat"
+DEFAULT_PROFILE = "score"
 
 
 def get_profile(name: str | None) -> Profile:
@@ -91,5 +85,17 @@ def get_profile(name: str | None) -> Profile:
     return PROFILES.get(name, PROFILES[DEFAULT_PROFILE])
 
 
-def profile_for_thinking(thinking: bool) -> Profile:
-    return PROFILES["analysis"] if thinking else PROFILES["chat"]
+def with_thinking(name: str | None, *, thinking: bool, effort: str = "medium") -> Profile:
+    """按单次请求覆盖思考开关。
+
+    返回新对象而不是改 `PROFILES`：那张表是所有请求共享的，改一次会影响后续每一句。
+    默认档位仍是关思考——开思考是用户在当前这一句上显式点的，不是常态。
+    """
+    base = get_profile(name)
+    if thinking == base.thinking:
+        return base
+    return replace(
+        base,
+        thinking=thinking,
+        reasoning_effort=effort if thinking else "none",
+    )
