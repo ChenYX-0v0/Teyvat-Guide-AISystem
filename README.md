@@ -10,9 +10,6 @@
 - 模型密钥只在本服务；业务服只持有 `AI_SERVICE_KEY`
 - ⚠️ **不输出 `traceId`**（全仓 `app/` 内零命中）。跨服务日志串联目前只能靠 `requestId` + 时间戳人肉对齐。
 
-> 📌 本 README 于 **2026-12-06 按代码校正**过一轮。此前 §3 写的「全部关闭思考模式」、
-> §5 写的 `LLM_TIMEOUT_SECONDS` 默认 55、§2 的「四个接口」均已与代码不符，见各节标注。
-
 ## 1. 快速开始
 
 ```powershell
@@ -28,12 +25,17 @@ Copy-Item .env.example .env
 #   DEEPSEEK_API_KEY + DEEPSEEK_BASE_URL （DeepSeek，备用供应商）
 #   两家可只配一家；都配则一家挂掉自动切另一家（见 §5）
 
-.\.venv\Scripts\python.exe -m app.main     # 监听 127.0.0.1:8090
+.\.venv\Scripts\python.exe -m app.main     # 监听 127.0.0.1:8090（host/port 读 .env）
 ```
 
-> 启动入口只有 `python -m app.main`（会读 `.env` 的 host/port）。
-> **不要**用裸 `uvicorn app.main:app`——它忽略 `.env` 端口，默认跑 8000。
-> 开发热重载：`$env:AI_RELOAD="1"; .\.venv\Scripts\python.exe -m app.main`
+> 两种起法，端口都得对上 8090：
+> `python -m app.main` 读 `.env` 的 host/port（开发热重载加 `$env:AI_RELOAD="1"`）；
+> 裸 `uvicorn app.main:app` **不读**这两个值、会默认跑 8000，用它就得显式带上。
+> `teyvat-docs\daily-brief.ps1` 起的是后者：
+> `uvicorn app.main:app --host 127.0.0.1 --port 8090 --reload --reload-dir app --reload-dir prompts`
+> （`prompts/` 必须一起监视：提示词是最常改的东西，只盯 `app/` 会出现「改了 news.json 但行为没变」。）
+> ⚠️ 本机 `--reload` 实测**第一轮之后 WatchFiles 会静默**，改完 `.py` 不报错也不生效；
+> 用 `.\daily-brief.ps1 doctor` 比源码 mtime 和进程启动时间，别靠猜。
 
 启动自检不通过会**直接失败**（缺密钥、缺上游 key、告警窗口配置矛盾等），不带病运行。
 
@@ -58,6 +60,9 @@ Invoke-RestMethod http://127.0.0.1:8090/health | ConvertTo-Json -Depth 5
 
 单测不访问网络；接口层测试把 LLM 工厂换成假实现，验证的是**规则与信封**，不是模型水平。
 
+> 2026-12-06 实测：`pytest -q` **62 passed**（0.89s），`ruff check .` 全绿。
+> 真实上游连通性另跑 `scripts\smoke_llm.py`，不在单测里。
+
 ## 2. 九个接口
 
 | 接口 | 干什么 | 调几次模型 | 幂等 |
@@ -76,8 +81,6 @@ Invoke-RestMethod http://127.0.0.1:8090/health | ConvertTo-Json -Depth 5
 但**流水线里没有任何一处调用它**，所以版式数据目前从未产出。
 
 字段定义见 `app/schemas/news.py`（`news` / `router` / `reply` / `search` 四个模块）。
-⚠️ `teyvat-docs/ai/02-新闻Agent设计.md` 只覆盖 score/compose/qa/layout，
-**`route` / `reply` / `search` 三个后加的接口没有对应设计文档**。
 
 ### 服务端强制的确定性规则
 
@@ -108,12 +111,10 @@ Invoke-RestMethod http://127.0.0.1:8090/health | ConvertTo-Json -Depth 5
 
 六个档位（`app/llm/profiles.py`）。
 
-> ⚠️ **2026-12-06 校正：原文「全部关闭思考模式」是错的，实际相反。**
-> **出稿链三站全开思考**（`score` / `write` / `qa` 均 `thinking=True, effort=high`），只有
-> `layout` / `route` / `reply` 关。改回来的理由写在 `profiles.py` 顶部：选稿、写稿、判事实
-> 都是不能含糊的环节，多想一会儿换来的排序与措辞质量比那几十秒值钱；
-> JSON 稳定性不靠"关思考"保证，而靠 `generate_json` 的校验与纠偏。
-> **代价是单站耗时从秒级变成分分钟级**，超时因此放宽到 600s/900s（见 §5）。
+**出稿链三站全开思考**（`score` / `write` / `qa` 均 `thinking=True, effort=high`），只有
+`layout` / `route` / `reply` 关。理由写在 `profiles.py` 顶部：选稿、写稿、判事实都是不能含糊的
+环节，多想一会儿换来的排序与措辞质量比那几十秒值钱；JSON 稳定性不靠"关思考"保证，而靠
+`generate_json` 的校验与纠偏。**代价是单站耗时从秒级变成分分钟级**，超时因此放宽到 600s（见 §5）。
 
 | profile | thinking | effort | temperature | max_tokens | 用于 |
 | --- | --- | --- | --- | --- | --- |
@@ -175,6 +176,9 @@ app/
 prompts/news.json          开发默认提示词（score / compose.pm / compose.editor / qa / route / reply）
 ```
 
+> ⚠️ `scripts/gen_prompt_sql.py` 是**上一代产品的遗留**：它硬读 `prompts/paimon.json`（仓库里只有 `news.json`），
+> 场景名也还是 `paimon_base/rules/fewshot`，实测直接 `FileNotFoundError`。别拿它生成迁移。
+
 分层纪律：`api → chains → llm/store`，`core` 被各层依赖但不反向依赖。
 
 ## 5. 配置
@@ -192,7 +196,7 @@ prompts/news.json          开发默认提示词（score / compose.pm / compose.
 | `SEARCH_BACKEND` / `SEARCH_STRATEGY` | 检索通道（`auto` / `responses` / `chat`）与 strategy（`turbo` / `max`）。**`auto` 一律走 Responses**——只有它能拿到结构化来源 URL；chat 通道上游不回 `search_info`，来源只能从正文正则抽 |
 | `SEARCH_FORCED` | 默认 `true`。**只对千问有效**：千问不强制就会凭记忆作答（`web_search_call` 一条没有 → `sources` 为空）；DeepSeek 指定 `tool_choice` 会直接 400 |
 | `LLM_PROVIDER_STYLE` | 单套部署时才需要：`auto` / `deepseek` / `qwen` / `none`（双供应商下由各自的 provider 决定） |
-| `LLM_TIMEOUT_SECONDS` | 默认 **600**（`settings.py:61`），`.env` 同为 600。⚠️ 旧值 55 已作废——出稿链开思考后单站就是分钟级，业务服总超时相应放到 **900s** |
+| `LLM_TIMEOUT_SECONDS` | 默认 **600**（`settings.py:61`），`.env` 同为 600。出稿链开思考后单站就是分钟级，业务服总超时相应放到 **900s** |
 | `SYSTEM_BUDGET_TOKENS` | 动态块可用 token；稳定段永远优先 |
 | `STRUCTURED_MAX_RETRIES` | 模型输出不合规时的纠偏重试次数（默认 1） |
 | `COMPOSE_MAX_REWRITES` | 成稿站重写次数（0 或 1） |
@@ -214,8 +218,8 @@ HTTP 状态码 == 响应体 `code`（业务服据此判断能否重试）。取�
 
 统一信封 `{code, message, data}`，**永不**透传上游原始错误与密钥。成功时 `code = 0`。
 
-> ⚠️ **本服务是三位码，业务服 A 是五位码**（A 侧 `40400 / 40400 / 50000` 这套）。
-> 两边口径**不一致**，A 侧必须自己映射——`teyvat-docs/ai/01` §4.1 原先写「与业务服完全一致」是错的。
+> ⚠️ **本服务是三位码，业务服 A 是五位码**（A 侧 `40400 / 50000` 这套）。
+> 两边口径**不一致**，A 侧必须自己映射。
 
 ## 7. Docker 部署（可选）
 
