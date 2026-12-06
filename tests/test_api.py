@@ -44,12 +44,17 @@ def client():
 
 
 def _patch(monkeypatch, module: str, payloads: list[Any]) -> None:
-    """dict 会被序列化成 JSON；str 原样吐出（用来构造"非 JSON"的坏响应）。"""
+    """dict 会被序列化成 JSON；str 原样吐出（用来构造"非 JSON"的坏响应）。
+
+    出稿三站现在走 `build_reasoning_llm`（要思考原文），所以打桩点跟着换。
+    """
     texts = [
         item if isinstance(item, str) else json.dumps(item, ensure_ascii=False)
         for item in payloads
     ]
-    monkeypatch.setattr(f"{module}.build_llm", lambda settings, profile, **kwargs: FakeLLM(texts))
+    monkeypatch.setattr(
+        f"{module}.build_reasoning_llm", lambda settings, profile, **kwargs: FakeLLM(texts)
+    )
 
 
 # ---------------------------------------------------------------- 基础

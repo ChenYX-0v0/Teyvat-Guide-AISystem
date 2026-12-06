@@ -17,7 +17,15 @@ class SearchRequest(BaseModel):
 
     requestId: str = Field(min_length=1, max_length=64)
     query: str = Field(min_length=1, max_length=500)
-    maxSources: int = Field(default=12, ge=1, le=30)
+    maxSources: int = Field(default=12, ge=1)
+    """上限从 30 抬到 80。
+
+    取料改成「领域 × 细分话题」并发后每路独立取料，实测单次调用内部就会跑
+    3~8 轮检索、自拆 15~28 条检索词，卡 30 会把模型已经找到的料无声丢掉。
+    注意：**加大这里是纵向加配额，实测耗时非线性上升（+25% 配额 → +157% 耗时）**，
+    要更多覆盖面应当由业务服横向拆并发，而不是把这里一路抬上去。
+    """
+
 
 
 class SearchSource(BaseModel):

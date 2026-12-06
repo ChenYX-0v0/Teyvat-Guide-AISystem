@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from langchain_core.messages import AIMessage
+
 from app.schemas.news import TokenUsage
 
 
@@ -79,6 +81,17 @@ def extract_usage(message: Any) -> TokenUsage:
         cached=int(cached or 0),
         reasoning=int(reasoning or 0),
     )
+
+
+def usage_from_raw(raw: dict[str, Any] | None) -> TokenUsage:
+    """流式场景：usage 是最后一个 chunk 里的裸 dict，包一层复用同一套字段映射。
+
+    流式没有 `AIMessage`，但字段名（prompt_tokens / prompt_cache_hit_tokens …）
+    与非流式完全一致，所以不另写一份解析，避免两处口径慢慢漂开。
+    """
+    if not raw:
+        return TokenUsage()
+    return extract_usage(AIMessage(content="", response_metadata={"token_usage": raw}))
 
 
 def finish_reason(message: Any) -> str:

@@ -3,10 +3,15 @@
 基于 **LangChain + OpenAI 兼容端点**的独立 AI 服务，服务对象是 `daily-brief`（业务服 A）。
 本服务只做一件事：**接收结构化输入，产出结构化 JSON**。
 
-- 对外接口：`GET /health`、`GET /metrics`、`POST /v1/{score,compose,qa,layout}`
+- 对外接口：`GET /health`、`GET /metrics`，以及 `POST /v1/` 下 **9 个**任务接口
+  （`score` / `compose` / `qa` / `layout` / `route` / `route/stream` / `reply` / `reply/stream` / `search`）
 - **无状态**：不落业务库、不存会话、不抓取网页；重启即恢复，可水平复制
 - 与业务服**完全独立**：不共享代码、不共享数据库，唯一耦合面是 HTTP 契约
 - 模型密钥只在本服务；业务服只持有 `AI_SERVICE_KEY`
+- ⚠️ **不输出 `traceId`**（全仓 `app/` 内零命中）。跨服务日志串联目前只能靠 `requestId` + 时间戳人肉对齐。
+
+> 📌 本 README 于 **2026-12-06 按代码校正**过一轮。此前 §3 写的「全部关闭思考模式」、
+> §5 写的 `LLM_TIMEOUT_SECONDS` 默认 55、§2 的「四个接口」均已与代码不符，见各节标注。
 
 ## 1. 快速开始
 
@@ -19,7 +24,9 @@ python -m venv .venv
 Copy-Item .env.example .env
 # 至少填两项：
 #   AI_SERVICE_KEY    .\.venv\Scripts\python.exe -c "import secrets;print(secrets.token_urlsafe(32))"
-#   DEEPSEEK_API_KEY  上游模型密钥（Qwen / DeepSeek 均可，见 §5）
+#   QIANWEN_API_KEY + QIANWEN_BASE_URL   （千问，主供应商）
+#   DEEPSEEK_API_KEY + DEEPSEEK_BASE_URL （DeepSeek，备用供应商）
+#   两家可只配一家；都配则一家挂掉自动切另一家（见 §5）
 
 .\.venv\Scripts\python.exe -m app.main     # 监听 127.0.0.1:8090
 ```
@@ -51,16 +58,26 @@ Invoke-RestMethod http://127.0.0.1:8090/health | ConvertTo-Json -Depth 5
 
 单测不访问网络；接口层测试把 LLM 工厂换成假实现，验证的是**规则与信封**，不是模型水平。
 
-## 2. 四个接口
+## 2. 九个接口
 
 | 接口 | 干什么 | 调几次模型 | 幂等 |
 | --- | --- | --- | --- |
-| `POST /v1/score` | 领域内打分排序，产出候选池 | 1 | 是（同输入同输出，温度 0.2） |
-| `POST /v1/compose` | 成稿：先定约束，再按约束写 | 2（+0~1 次重写） | 否（有语言变化） |
-| `POST /v1/qa` | 质检：只报可定位的问题 | 1 | 近乎幂等（温度 0.1） |
+| `POST /v1/score` | 领域内打分排序，产出候选池 | 1 | 近似（同输入同档位，但开思考后不保证逐字一致） |
+| `POST /v1/compose` | 成稿：先定约束（PM），再按约束写（editor） | 2（+0~1 次重写） | 否（有语言变化） |
+| `POST /v1/qa` | 质检：只报可定位的问题 | 1 | 近似 |
 | `POST /v1/layout` | 排版：分组 + 标签 + 常量文案 | **0**（纯模板） | 是 |
+| `POST /v1/route` | 意图路由：10 个 intent + 槽位抽取 | 1 | 近似 |
+| `POST /v1/route/stream` | 同上，SSE | 1 | 否 |
+| `POST /v1/reply` | 措辞：把已执行的结果说成一句人话 | 1 | 否 |
+| `POST /v1/reply/stream` | 同上，SSE | 1 | 否 |
+| `POST /v1/search` | 联网检索：回 `answer` + 来源 URL + 上游实际检索词 | 1~N（模型自主多轮，**我们控制不了轮次**） | 否 |
 
-字段定义见 `app/schemas/news.py`，与 `teyvat-docs/ai/02-新闻Agent设计.md` 逐字段对齐。
+**`layout` 的实际状态**：本服务侧已实现，业务服 `ai_client.layout()` 也已封装，
+但**流水线里没有任何一处调用它**，所以版式数据目前从未产出。
+
+字段定义见 `app/schemas/news.py`（`news` / `router` / `reply` / `search` 四个模块）。
+⚠️ `teyvat-docs/ai/02-新闻Agent设计.md` 只覆盖 score/compose/qa/layout，
+**`route` / `reply` / `search` 三个后加的接口没有对应设计文档**。
 
 ### 服务端强制的确定性规则
 
@@ -89,23 +106,37 @@ Invoke-RestMethod http://127.0.0.1:8090/health | ConvertTo-Json -Depth 5
 
 ## 3. 档位与提示词
 
-四站各一个档位（`app/llm/profiles.py`）。**全部关闭思考模式**：思考模式的输出更容易
-夹带解释文字、破坏 JSON 可解析性；结构化输出的收益来自提示词与校验，不来自"想得更久"。
+六个档位（`app/llm/profiles.py`）。
 
-| profile | temperature | max_tokens | 用于 |
-| --- | --- | --- | --- |
-| `score` | 0.2 | 2048 | 打分排序 |
-| `write` | 0.7 | 4096 | 成稿（要一点语言变化） |
-| `qa` | 0.1 | 2048 | 质检（判事实，不做创作） |
-| `layout` | — | — | 当前不调模型 |
+> ⚠️ **2026-12-06 校正：原文「全部关闭思考模式」是错的，实际相反。**
+> **出稿链三站全开思考**（`score` / `write` / `qa` 均 `thinking=True, effort=high`），只有
+> `layout` / `route` / `reply` 关。改回来的理由写在 `profiles.py` 顶部：选稿、写稿、判事实
+> 都是不能含糊的环节，多想一会儿换来的排序与措辞质量比那几十秒值钱；
+> JSON 稳定性不靠"关思考"保证，而靠 `generate_json` 的校验与纠偏。
+> **代价是单站耗时从秒级变成分分钟级**，超时因此放宽到 600s/900s（见 §5）。
+
+| profile | thinking | effort | temperature | max_tokens | 用于 |
+| --- | --- | --- | --- | --- | --- |
+| `score` | **开** | high | `None` | 8192 | 打分排序 |
+| `write` | **开** | high | `None` | 16384 | 成稿（PM 约束 + 落笔，可能一次重写） |
+| `qa` | **开** | high | `None` | 8192 | 质检（判事实，不改写） |
+| `layout` | 关 | — | 0.0 | 1024 | 当前纯模板，不调模型 |
+| `route` | 关 | — | 0.1 | 800 | 意图路由，输出短 JSON |
+| `reply` | 关 | — | **0.5** | 400 | 对话措辞（温度太低会变成电报体） |
+
+**开思考时 `temperature` 无效**——`build_llm` / `ReasoningChat` 都会丢弃它，所以前三档统一置
+`None`，避免误以为生效。`max_tokens` 之所以给到 8192/16384，是因为**推理内容也算在
+completion 里**，上限太窄会把思考截断。
+
+单次请求可用 `with_thinking()` 覆盖开关；它返回新对象而不是改共享的 `PROFILES` 表。
 
 ### 前缀缓存（省钱关键）
 
 上游缓存命中的输入单价约为未命中的 **1/50**。因此提示词严格「**稳定在前、动态在后**」：
 
 ```
-score / compose.pm / compose.editor / qa（稳定，来自 prompt store）
-    → 请求级动态块（候选池、待检条目、约束）   ← 每次变化
+score / compose.pm / compose.editor / qa / route / reply（稳定，来自 prompt store）
+    → 请求级动态块（候选池、待检条目、约束、用户原话）   ← 每次变化
 ```
 
 **不要**在稳定段注入时间戳、随机数、每次变化的统计值——那会让整段前缀缓存失效。
@@ -117,25 +148,31 @@ score / compose.pm / compose.editor / qa（稳定，来自 prompt store）
 app/
 ├── main.py                FastAPI 入口 / 异常处理 / lifespan
 ├── api/
-│   ├── health.py           探活（免鉴权，回显模型与场景）
-│   ├── tasks.py            四个任务接口
+│   ├── health.py           探活（免鉴权，回显供应商 / 模型 / 档位 / 场景）
+│   ├── tasks.py            9 个任务接口（含 4 个 SSE 流式）
 │   ├── metrics.py          指标 + 告警规则状态
 │   └── deps.py             依赖注入
 ├── chains/
 │   ├── assembly.py         提示词装配（稳定在前、动态在后）
 │   ├── score.py            领域打分
 │   ├── compose.py          成稿（PM + 编辑两步）
-│   ├── qa.py               质检（含 block 降级）
-│   └── layout.py           排版（纯模板）
+│   ├── qa.py               质检（含无证据 block 降级为 warn）
+│   ├── layout.py           排版（纯模板）
+│   ├── router.py           意图路由
+│   ├── reply.py            对话措辞（含流式）
+│   └── search.py           联网检索（responses / chat 双通道）
 ├── core/                  settings / logger / envelope / errors / security / tokens / metrics / alerting
 ├── llm/
+│   ├── providers.py        供应商定义（千问主 / DeepSeek 备，含各自 search 工具名）
+│   ├── failover.py         主备切换判定（`is_switchable`）；检索「没搜到」也算失败
 │   ├── deepseek.py         ChatOpenAI 工厂（供应商风格自适应）
-│   ├── profiles.py         四站档位
+│   ├── thinking.py         手写 payload 取 `reasoning_content`（仅对话链需要）
+│   ├── profiles.py         六档档位
 │   ├── invoke.py           消息适配（文本 / token / finish_reason）
 │   └── structured.py       JSON 提取 → 校验 → 纠偏重试 1 次
-├── schemas/news.py        对外契约（请求严格、模型输出宽松）
-└── store/                 提示词存储（file / http）+ TTL 缓存
-prompts/news.json          开发默认提示词（score / compose.pm / compose.editor / qa）
+├── schemas/               news / router / reply / search 四份对外契约
+└── store/                 提示词来源（base / file_store / http_store / prompt_store）+ TTL 缓存
+prompts/news.json          开发默认提示词（score / compose.pm / compose.editor / qa / route / reply）
 ```
 
 分层纪律：`api → chains → llm/store`，`core` 被各层依赖但不反向依赖。
@@ -148,9 +185,14 @@ prompts/news.json          开发默认提示词（score / compose.pm / compose.
 | --- | --- |
 | `AI_SERVICE_KEY` | 校验 `X-AI-Key`，**必须独立生成，禁止复用业务服密钥** |
 | `ALLOW_INSECURE_DEV` | 仅本机调试用；生产必须为 `false` |
-| `DEEPSEEK_BASE_URL` / `LLM_MODEL` | OpenAI 兼容端点与模型 ID（变量名沿用 `DEEPSEEK_*` 以兼容旧部署） |
-| `LLM_PROVIDER_STYLE` | `auto` / `deepseek` / `qwen` / `none`：思考参数形态 |
-| `LLM_TIMEOUT_SECONDS` | 默认 55（业务服 60s，留 5s 余量） |
+| `LLM_PRIMARY` / `LLM_FALLBACK` | 主备顺序（`qianwen` / `deepseek` / `off`）；主不可用时自动切备用 |
+| `QIANWEN_*` | 千问端点：`QIANWEN_API_KEY` / `QIANWEN_BASE_URL` / `QIANWEN_LLM_MODEL` / `QIANWEN_SEARCH_MODEL` |
+| `DEEPSEEK_*` | DeepSeek 端点：`DEEPSEEK_API_KEY` / `DEEPSEEK_BASE_URL` / `DEEPSEEK_LLM_MODEL` / `DEEPSEEK_SEARCH_MODEL` |
+| `DEEPSEEK_SUPPORTS_SEARCH` | 默认 `true`：DeepSeek 的服务端工具是 `deepseek_web_search`，声明对了就能检索 |
+| `SEARCH_BACKEND` / `SEARCH_STRATEGY` | 检索通道（`auto` / `responses` / `chat`）与 strategy（`turbo` / `max`）。**`auto` 一律走 Responses**——只有它能拿到结构化来源 URL；chat 通道上游不回 `search_info`，来源只能从正文正则抽 |
+| `SEARCH_FORCED` | 默认 `true`。**只对千问有效**：千问不强制就会凭记忆作答（`web_search_call` 一条没有 → `sources` 为空）；DeepSeek 指定 `tool_choice` 会直接 400 |
+| `LLM_PROVIDER_STYLE` | 单套部署时才需要：`auto` / `deepseek` / `qwen` / `none`（双供应商下由各自的 provider 决定） |
+| `LLM_TIMEOUT_SECONDS` | 默认 **600**（`settings.py:61`），`.env` 同为 600。⚠️ 旧值 55 已作废——出稿链开思考后单站就是分钟级，业务服总超时相应放到 **900s** |
 | `SYSTEM_BUDGET_TOKENS` | 动态块可用 token；稳定段永远优先 |
 | `STRUCTURED_MAX_RETRIES` | 模型输出不合规时的纠偏重试次数（默认 1） |
 | `COMPOSE_MAX_REWRITES` | 成稿站重写次数（0 或 1） |
@@ -159,16 +201,21 @@ prompts/news.json          开发默认提示词（score / compose.pm / compose.
 
 ## 6. 错误码
 
-HTTP 状态码 == 响应体 `code`（业务服据此判断能否重试）：
+HTTP 状态码 == 响应体 `code`（业务服据此判断能否重试）。取值见 `core/envelope.py:14-25`：
 
 | code | 含义 | 业务服是否可重试 |
 | --- | --- | --- |
-| 400 | 入参不合法 / 超长 / 多传未知字段 | ❌ |
+| 400 | 入参不合法 / 超长 / 多传未知字段（请求模型 `extra="forbid"`） | ❌ |
 | 401 | `X-AI-Key` 缺失或错误 | ❌ |
+| 404 | 路径不存在 | ❌ |
+| 429 | 上游限流 | ✅（1 次） |
 | 500 | 模型反复给出不可用结构（带 `data.raw`） | ✅（1 次） |
-| 502 / 503 / 504 | 上游错误 / 限流 / 超时 | ✅（1 次） |
+| 502 / 503 / 504 | 上游错误 / 不可用 / 超时 | ✅（1 次） |
 
-统一信封 `{code, message, data}`，**永不**透传上游原始错误与密钥。
+统一信封 `{code, message, data}`，**永不**透传上游原始错误与密钥。成功时 `code = 0`。
+
+> ⚠️ **本服务是三位码，业务服 A 是五位码**（A 侧 `40400 / 40400 / 50000` 这套）。
+> 两边口径**不一致**，A 侧必须自己映射——`teyvat-docs/ai/01` §4.1 原先写「与业务服完全一致」是错的。
 
 ## 7. Docker 部署（可选）
 

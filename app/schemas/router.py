@@ -26,6 +26,8 @@ Intent = Literal[
     "brief_lookup",
     "domain_create",
     "source_create",
+    "source_list",
+    "source_recommend",
     "news_check",
     "help",
 ]
@@ -38,9 +40,20 @@ INTENTS: tuple[str, ...] = (
     "brief_lookup",
     "domain_create",
     "source_create",
+    "source_list",
+    "source_recommend",
     "news_check",
     "help",
 )
+
+
+class RouteTurn(BaseModel):
+    """一句历史消息。只认这两个角色：system 不该由前端带上来。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    role: Literal["user", "assistant"]
+    content: str = Field(max_length=2000)
 
 
 class RouteContext(BaseModel):
@@ -55,6 +68,10 @@ class RouteContext(BaseModel):
     briefDates: list[str] = Field(default_factory=list)
     """最近几份草稿的日期，供 brief_lookup 参考。"""
     articleCount: int | None = None
+    webEnabled: bool = True
+    """用户是否开着联网检索。关掉时不能说「我去联网查」，否则回复与执行对不上。"""
+    history: list[RouteTurn] = Field(default_factory=list)
+    """本轮之前的几句话，从旧到新。没有它接不住「就那个」「第二条详细说说」。"""
 
 
 class RouteRequest(BaseModel):
@@ -66,6 +83,9 @@ class RouteRequest(BaseModel):
     # 用户在当前这一句上点了「深度思考」：开思考并把推理过程回传。
     # 默认关——思考会变慢，只在该看的场景才开。
     thinking: bool = False
+    # 前端模型选择器选中的项，形如 `qianwen:qwen3.8-max`。空串 = 用部署默认主备。
+    # 只影响「先用谁、用哪个型号」，其余端点在链上继续当容灾。
+    model: str = Field(default="", max_length=80)
 
 
 class RouteModelOutput(BaseModel):

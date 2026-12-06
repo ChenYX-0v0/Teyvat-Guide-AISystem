@@ -30,6 +30,7 @@ from app.core.errors import AIServiceError
 from app.core.logger import configure_logging, get_logger
 from app.core.metrics import record_ai_error, record_request
 from app.core.settings import get_settings
+from app.llm.providers import build_chain
 from app.store.prompt_store import PromptStoreService, create_backend
 
 _log = get_logger()
@@ -66,15 +67,21 @@ async def lifespan(app: FastAPI):
             hint="未配置 ALERT_WEBHOOK_URL：告警只写日志（alert.fired / alert.resolved）",
         )
 
+    chain = build_chain(settings)
     _log.info(
         "service.started",
         version=__version__,
         host=settings.ai_server_host,
         port=settings.ai_server_port,
-        model=settings.llm_model,
+        # 双供应商：把主备两家都打出来，而不是只回显一个 model 名
+        providers=[p.name for p in chain],
+        model=chain[0].model if chain else settings.llm_model,
+        search_chain=[p.name for p in build_chain(settings, for_search=True)],
         prompt_store=settings.prompt_store_mode,
         insecure_dev=settings.allow_insecure_dev,
     )
+    if not chain:
+        _log.warning("service.no_provider", hint="千问与 DeepSeek 都不可用，所有模型接口会 500")
     try:
         yield
     finally:

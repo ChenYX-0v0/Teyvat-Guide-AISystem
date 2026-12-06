@@ -8,22 +8,31 @@
 
 **是**：
 - 无状态：不落库、不存会话、不缓存用户数据
-- 只做模型相关的事：打分、成稿、质检、排版
+- 只做模型相关的事：打分、成稿、质检、排版，以及后加的意图路由、对话措辞、服务端托管检索
 - 唯一对外耦合面是 HTTP 契约（`app/schemas/news.py`）
 
 **不是**（做了就是越界，会返工）：
-- ❌ 抓网页 / 解析 RSS / 去重入库 —— 那是 A 的流水线
+- ❌ **自己**抓网页 / 解析 RSS / 去重入库 —— 那是 A 的流水线
+  > 📌 **`/v1/search` 不算越界，但要看清它做了什么**：它调用供应商的**服务端托管检索**
+  > （千问 `web_search` / DeepSeek `deepseek_web_search`），拿回来的是**一串 URL**，
+  > B **从不下载任何页面**、也不解析正文。下载 + 抽正文 + 落库全在 A 侧 `fetch.py`。
+  > 边界没破，但别照着这一条否定 `/v1/search` 的合法性，也别把它做成"顺手抓正文"。
 - ❌ 判内容合规的最终裁决 —— B 只给 `severity`，发不发由 A 决定
 - ❌ 维护栏目词表 —— 中文名由 A 通过 `domainLabels` 传进来
 - ❌ 接受前端直连 —— `CORS_ORIGINS` 默认留空，就是这个意思
+
+> ⚠️ **2026-12-06 校正**：本节原写「唯一对外耦合面是 HTTP 契约（`app/schemas/news.py`）」。
+> 实际契约已拆成 **`news` / `router` / `reply` / `search` 四个模块**，接口也从 4 个变成 9 个。
 
 ## 2. 目录与分层
 
 ```
 api/      路由：只做「校验入参 → 调 chain → 套信封」
 chains/   业务规则：确定性逻辑写在这里，不写在提示词里
-llm/      模型调用：profiles（档位）/ invoke（消息适配）/ structured（JSON 校验重试）
-schemas/  契约模型
+llm/      模型调用：profiles（档位）/ providers（供应商）/ failover（主备切换）/
+          deepseek（ChatOpenAI 工厂）/ invoke（消息适配）/ thinking（手写 payload 取
+          reasoning_content）/ structured（JSON 校验重试）
+schemas/  契约模型（news / router / reply / search）
 store/    提示词来源（file / http）+ TTL 缓存
 core/     地基：settings / logger / envelope / errors / security / tokens / metrics / alerting
 ```
@@ -62,7 +71,8 @@ core/     地基：settings / logger / envelope / errors / security / tokens / m
 1. `schemas/news.py`：加 `<Task>Request` / `<Task>Data`（响应）与 `<Task>ModelOutput`（模型输出，宽松）
 2. `prompts/news.json`：加场景 key（如 `compose.pm`），`version` 递增
 3. `chains/assembly.py`：加 `SCENE_<TASK>` 常量；`api/health.py` 的 `scenes` 列表同步
-4. `llm/profiles.py`：决定用哪个档位（默认不开思考）
+4. `llm/profiles.py`：决定用哪个档位。**注意出稿三站（score / write / qa）现为 `thinking=True, effort=high`**，
+   此时 `temperature` 被丢弃、`max_tokens` 要留出推理空间；只有需要快速短输出的站才关思考
 5. `chains/<task>.py`：`load_scene` → `build_user_block` → `generate_json` → **规则兜底**
 6. `api/tasks.py`：加路由（`/v1/*` 必须挂 `require_ai_key`）
 7. `tests/test_units.py` 补规则用例、`tests/test_api.py` 补接口用例（用 `FakeLLM`，不打真模型）

@@ -33,13 +33,23 @@ def test_envelope_shape():
     }
 
 
-def test_profiles_are_the_four_task_stages():
-    assert set(PROFILES) == {"score", "write", "qa", "layout"}
-    # 四站都输出 JSON：一律关闭思考，避免模型在 JSON 前后夹解释性文字
-    for profile in PROFILES.values():
+def test_profiles_cover_every_task_stage():
+    # 每加一个任务站就补一个档位：route 判意图、reply 只做措辞
+    assert set(PROFILES) == {"score", "write", "qa", "layout", "route", "reply"}
+    # 出稿三站（选稿 / 写稿 / 质检）全开思考：这三个环节的推理原文要能回放
+    for name in ("score", "write", "qa"):
+        profile = PROFILES[name]
+        assert profile.thinking is True
+        assert profile.thinking_param["type"] == "enabled"
+        # 思考模式下温度无效，配了只会误导
+        assert profile.temperature is None
+        # 推理也占 completion 额度，上限必须比「只出 JSON」宽
+        assert profile.max_tokens >= 8192
+    # 对话两站仍是关思考：聊天要快，且不需要把推理给用户
+    for name in ("route", "reply", "layout"):
+        profile = PROFILES[name]
         assert profile.thinking is False
         assert profile.thinking_param == {"type": "disabled"}
-        assert profile.temperature is not None
 
 
 def test_usage_extraction_from_raw_metadata():

@@ -16,7 +16,14 @@ import structlog
 _configured = False
 
 # 需要脱敏的字段名（小写匹配）
-_REDACT_KEYS = {"api_key", "authorization", "x-ai-key", "x-internal-key", "deepseek_api_key"}
+_REDACT_KEYS = {
+    "api_key",
+    "authorization",
+    "x-ai-key",
+    "x-internal-key",
+    "deepseek_api_key",
+    "qianwen_api_key",
+}
 
 
 def _redact(_logger: Any, _method: str, event_dict: dict[str, Any]) -> dict[str, Any]:

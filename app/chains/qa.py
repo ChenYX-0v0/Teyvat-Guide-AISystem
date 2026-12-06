@@ -24,9 +24,9 @@ from app.chains.assembly import SCENE_QA, build_user_block, dynamic_budget, load
 from app.core.logger import get_logger
 from app.core.metrics import record_completion
 from app.core.settings import Settings
-from app.llm.deepseek import build_llm
 from app.llm.profiles import get_profile
 from app.llm.structured import generate_json
+from app.llm.thinking import build_reasoning_llm
 from app.schemas.news import QaData, QaIssue, QaModelOutput, QaRequest
 from app.store.prompt_store import PromptStoreService
 
@@ -36,6 +36,9 @@ MAX_ISSUES_PER_ITEM = 3
 _VALID_SEVERITY = {"block", "warn", "info"}
 # 文风类问题只配 info：B 不判"写得好不好"，那是人的事
 _STYLE_KINDS = {"style", "tone", "wording", "voice", "文风", "语气"}
+# 重复内容类：上限 warn，见 _apply_rules 里的说明
+_DUPLICATE_KINDS = {"duplicate", "dup", "repeat", "重复"}
+
 
 
 def _render_items(req: QaRequest) -> str:
@@ -77,6 +80,10 @@ def _apply_rules(req: QaRequest, output: QaModelOutput) -> list[QaIssue]:
             severity = "info"
         if kind in _STYLE_KINDS:
             severity = "info"
+        if kind in _DUPLICATE_KINDS:
+            # 去重只判 warn：删哪一条是编排与人的决定。
+            # 而且 B 看不到别的条目的 evidenceCandidates，无从满足 block 的逐字取证要求。
+            severity = "warn" if severity == "block" else severity
 
         evidence_id = (raw.evidenceId or "").strip() or None
         quote = (raw.quote or "").strip() or None
@@ -109,15 +116,20 @@ def _apply_rules(req: QaRequest, output: QaModelOutput) -> list[QaIssue]:
 
 async def run_qa(settings: Settings, store: PromptStoreService, req: QaRequest) -> QaData:
     system_text = await load_scene(store, SCENE_QA)
+    anchor = f"今天是：{req.date}（时效判断基准）" if req.date else "本次未给出日期，不做时效判定。"
     user_text = build_user_block(
         [
+            anchor,
             f"共 {len(req.items)} 条待检。只给出可定位的问题，每条最多 3 条。",
             "【待检条目与证据】\n" + _render_items(req),
         ],
-        budget_tokens=dynamic_budget(settings),
+        budget_tokens=dynamic_budget(settings, get_profile("qa")),
     )
 
-    llm = build_llm(settings, get_profile("qa"))
+    # 判 block 是最需要理由的一步：思考原文要能回放，不能只留一句 message
+    llm = build_reasoning_llm(settings, get_profile("qa"), target=req.model)
+
+    capture: dict[str, str] = {}
     started = time.perf_counter()
     output, usage, _ = await generate_json(
         llm,
@@ -125,7 +137,9 @@ async def run_qa(settings: Settings, store: PromptStoreService, req: QaRequest) 
         QaModelOutput,
         scene=SCENE_QA,
         max_retries=settings.structured_max_retries,
+        capture=capture,
     )
+    reasoning = capture.get("reasoning", "")
     elapsed_ms = int((time.perf_counter() - started) * 1000)
 
     issues = _apply_rules(req, output)
@@ -138,6 +152,7 @@ async def run_qa(settings: Settings, store: PromptStoreService, req: QaRequest) 
         blocked=sum(1 for issue in issues if issue.severity == "block"),
         downgraded=sum(1 for issue in issues if issue.downgradedFrom),
         tokens_cached=usage.cached,
+        reasoning_chars=len(reasoning),
         elapsed_ms=elapsed_ms,
     )
 
@@ -146,4 +161,5 @@ async def run_qa(settings: Settings, store: PromptStoreService, req: QaRequest) 
         tokens=usage,
         elapsedMs=elapsed_ms,
         model=llm.model_name,
+        reasoning=reasoning,
     )

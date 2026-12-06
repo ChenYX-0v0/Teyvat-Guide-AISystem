@@ -29,6 +29,7 @@ SCENE_COMPOSE_PM = "compose.pm"
 SCENE_COMPOSE_EDITOR = "compose.editor"
 SCENE_QA = "qa"
 SCENE_ROUTE = "route"
+SCENE_REPLY = "reply"
 
 # 提示词完全取不到时的兜底：不追求好用，只保证"不带病裸奔"。
 _MINIMAL_FALLBACK = (
@@ -50,7 +51,15 @@ async def load_scene(store: PromptStoreService, scene: str) -> str:
 
 
 def build_user_block(parts: list[str], *, budget_tokens: int) -> str:
-    """把动态块按优先级拼成一条 user 内容，超预算时从后往前丢。"""
+    """把动态块按优先级拼成一条 user 内容。
+
+    `budget_tokens <= 0` 表示**不限制**：原样全量拼上去。
+    试验阶段刻意默认不限制——之前按预算截断会把候选清单从**文本中间**切掉，
+    日志里只留 `in:43 out:7` 这种看不懂的数字，实际是模型只读到十几条。
+    吞数据比多花 token 严重得多：前者让结论失去意义，后者只是成本。
+    """
+    if budget_tokens <= 0:
+        return "\n\n".join(text for text in parts if text)
     accepted: list[str] = []
     remaining = budget_tokens
 
@@ -70,6 +79,13 @@ def build_user_block(parts: list[str], *, budget_tokens: int) -> str:
     return "\n\n".join(accepted)
 
 
-def dynamic_budget(settings: Settings) -> int:
-    """动态块可用的 token 预算。"""
+def dynamic_budget(settings: Settings, profile: object | None = None) -> int:
+    """动态块可用的 token 预算。
+
+    档位自带 `dynamic_tokens` 时优先用它（打分/成稿这类重货场景需要远大于全局的值），
+    否则回落到 `SYSTEM_BUDGET_TOKENS`。
+    """
+    per_profile = getattr(profile, "dynamic_tokens", 0) or 0
+    if per_profile > 0:
+        return per_profile
     return max(0, settings.system_budget_tokens)

@@ -39,13 +39,13 @@ class DroppedItem(BaseModel):
 
 
 class ScoreArticle(BaseModel):
-    """候选文章：`excerpt ≤ 400 字` 由摘要阶段保证，这里只做兜底截断。"""
+    """候选文章：业务服送正文前 900 字（`MAX_EXCERPT_CHARS`），这里只做兜底截断。"""
 
     model_config = ConfigDict(extra="ignore")
 
     articleId: int
-    title: str = Field(min_length=1, max_length=300)
-    excerpt: str | None = Field(default=None, max_length=1200)
+    title: str = Field(min_length=1)
+    excerpt: str | None = None
     publishedAt: str | None = None
     source: str | None = None
     weight: int | None = Field(default=None, ge=0, le=1000)
@@ -57,16 +57,63 @@ class ScoreRequest(BaseModel):
     requestId: str = Field(min_length=1, max_length=64)
     domain: str = Field(min_length=1, max_length=32)
     date: str = Field(pattern=_DATE)
-    poolSize: int = Field(default=20, ge=1, le=30)
-    articles: list[ScoreArticle] = Field(min_length=1, max_length=30)
-    """单次最多 30 条（`ai/02` §2 批量策略），超出由业务服先截断。"""
+    poolSize: int = Field(default=20, ge=1)
+    articles: list[ScoreArticle] = Field(min_length=1)
+    """单次最多 120 条。
+
+    原上限 30 是「一领域一次检索、只喂 20 条」时代的产物。取料改成
+    「领域 × 细分话题」并发之后，一领域能拿到几十上百条，卡在 30 会让
+    fan-out 多抓的料在这里再截一刀（见 `teyvat-docs/daily-brief/13` §7.3）。
+    """
+    focus: str = Field(default="")
+    """本次出稿的**用户手填**特别关注点。
+
+    只影响选稿权重：相关的提分、无关的降权，不改条数与格式约束。
+    空串 = 按领域默认口径打分。
+    """
+    domainStandard: str = Field(default="")
+    """领域预设里的**选稿标准**（业务服 `DomainPreset.skill.picks`）。
+
+    与 `focus` 刻意分成两个字段：picks 是该领域长期稳定的判据（「一手信源与官方公告
+    优先；泄露与「舅舅党」只能作旁证」），focus 是用户这一次的临时要求。
+    混在一个字段里会出现「用户一填，领域标准就没了」。
+    """
+    domainLabel: str = Field(default="", max_length=32)
+    """领域中文名（业务服维护，B 不建词表）。"""
+    model: str = Field(default="", max_length=80)
+    """`provider:model`，空串用部署默认主备。
+
+    出稿三站（score / compose / qa）此前**没有这个字段**，前端选不了模型，
+    也就没法拿同一份料对比千问与 DeepSeek 的成稿能力。
+    """
+
+    region: str = Field(default="", max_length=8)
+    """本次的地域口径：`cn`=只要国内来源，`global`=只要海外来源，空=不限。
+
+    与 focus 的分工：focus 是自由文本（模型自己权衡），region 是明确指令——
+    打分站要据此给每条候选标注 `region`，业务服按它优先勾选。
+    """
 
 
 class ScoreCandidate(BaseModel):
     articleId: int
     score: int = Field(ge=0, le=100)
     keyFact: str
+    titleCn: str = ""
+    """简体中文标题，供业务服展示。
+
+    产品语境是中文系统，候选池与长图都不该出现英文原句或繁体字。
+    此前这个字段不存在，界面只能拿抓回来的页面原标题充数，于是出现
+    「VALORANT Patch Notes 13.11」「台灣玩家課金撐起全球半壁江山！…」这类条目
+    —— 模型其实已经把内容译成了简体（写在 keyFact 里），但展示层用的是原标题。
+    转换交给模型，**服务端在规则层验收**：含繁体或整句英文就回退，不原样放行。
+    """
     reason: str | None = None
+    region: str = ""
+    """这条候选的地域：`cn`（中国大陆）/ `global`（海外）/ 空（判断不了）。
+
+    模型按来源与内容判断，业务服只做搬运与优先勾选，不自己猜。
+    """
 
 
 class ScoreData(BaseModel):
@@ -79,6 +126,12 @@ class ScoreData(BaseModel):
     tokens: TokenUsage = Field(default_factory=TokenUsage)
     elapsedMs: int = 0
     model: str = ""
+    reasoning: str = ""
+    """模型的思考原文（出稿链全站开思考）。
+
+    业务服（A）只做搬运：落库给「查看过程」页复盘「为什么这么排序」。
+    不是给用户看的正文，也不进任何 prompt。
+    """
 
 
 class _ScoreCandidateRaw(BaseModel):
@@ -87,7 +140,9 @@ class _ScoreCandidateRaw(BaseModel):
     articleId: int | None = None
     score: float | None = None
     keyFact: str | None = None
+    titleCn: str | None = None
     reason: str | None = None
+    region: str | None = None
 
 
 class ScoreModelOutput(BaseModel):
@@ -119,6 +174,24 @@ class ComposeCandidate(BaseModel):
     reason: str | None = None
     title: str
     source: str | None = None
+    excerpt: str | None = None
+    """正文切片（业务服送前 3000 字）。
+
+    **这是成稿站能不能写出「一句话自解释」的前提**。此前只有打分站产出的 `keyFact`
+    一行，编辑站等于在给一句话改写另一句话。三个站里只有它是倒挂的：选稿站 900 字、
+    质检站 1500 字证据，唯独真正动笔的成稿站是 0。走到成稿的候选不超过 18 条，
+    所以直接把正文给足。
+    ⚠️ 配套看 `write.dynamic_tokens=20000`：预算低于实际长度时 `build_user_block`
+    会**静默截断**，从响应里看不出任何区别。
+    """
+
+    conflicts: list[dict] | None = None
+
+    """业务服的跨源核对结果：`[{kind, field, values, withArticleId, note}]`。
+
+    `kind="number"` → 成稿时必须写明口径（如「按含变更批次口径 1978 款」），
+    不许挑一个数当结论；`kind="duplicate"` → 同事件重复稿，优先合并而不是并列出两条。
+    """
 
 
 class ComposeRequest(BaseModel):
@@ -127,7 +200,16 @@ class ComposeRequest(BaseModel):
     requestId: str = Field(min_length=1, max_length=64)
     date: str = Field(pattern=_DATE)
     profile: ComposeProfile
-    candidates: list[ComposeCandidate] = Field(min_length=1, max_length=60)
+    candidates: list[ComposeCandidate] = Field(min_length=1)
+    styleGuides: dict[str, str] = Field(default_factory=dict)
+    """领域 → 写作口径（业务服 `DomainPreset.skill.style`）。
+
+    此前这段文案从未传给模型，结果每个领域写出来都是同一个口吻——
+    体育该「不做胜负预测」、财经该「不给投资建议」，全都没生效。
+    """
+    model: str = Field(default="", max_length=80)
+    """`provider:model`，空串用部署默认。"""
+
 
 
 class ComposeStyle(BaseModel):
@@ -138,7 +220,7 @@ class ComposeStyle(BaseModel):
     maxWhyChars: int = Field(default=60, ge=10, le=200)
     mustContainNumber: bool = True
     tone: str = "neutral"
-    totalCharsBudget: int = Field(default=640, ge=120, le=2000)
+    totalCharsBudget: int = Field(default=640, ge=0)
 
 
 class ComposeItem(BaseModel):
@@ -163,6 +245,8 @@ class ComposeData(BaseModel):
     tokens: TokenUsage = Field(default_factory=TokenUsage)
     elapsedMs: int = 0
     model: str = ""
+    reasoning: str = ""
+    """PM + 编辑（含重写）的思考原文，按 `【PM】/【编辑】/【重写】` 分段拼接。"""
 
 
 class ComposePmOutput(BaseModel):
@@ -200,7 +284,7 @@ class QaEvidence(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     evidenceId: str = Field(min_length=1, max_length=64)
-    text: str = Field(min_length=1, max_length=2000)
+    text: str = Field(min_length=1)
 
 
 class QaItem(BaseModel):
@@ -209,14 +293,25 @@ class QaItem(BaseModel):
     itemRank: int
     headline: str
     fact: str
-    evidenceCandidates: list[QaEvidence] = Field(default_factory=list, max_length=10)
+    evidenceCandidates: list[QaEvidence] = Field(default_factory=list)
 
 
 class QaRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     requestId: str = Field(min_length=1, max_length=64)
-    items: list[QaItem] = Field(min_length=1, max_length=20)
+    date: str = Field(default="", max_length=10)
+    """这份稿的出稿日期，充当时效判断里的「今天」。
+
+    此前质检请求里没有日期，模型就无法判断「已经过去的报名/考试通告不该上今天的稿」。
+    空串表示不做时效判定。
+    """
+    items: list[QaItem] = Field(min_length=1)
+    """整批一次给：判「重复内容」必须同时看到所有条目，逐条调用永远发现不了。"""
+    model: str = Field(default="", max_length=80)
+    """`provider:model`，空串用部署默认。"""
+
+
 
 
 class QaIssue(BaseModel):
@@ -235,6 +330,8 @@ class QaData(BaseModel):
     tokens: TokenUsage = Field(default_factory=TokenUsage)
     elapsedMs: int = 0
     model: str = ""
+    reasoning: str = ""
+    """质检的思考原文：为什么判 block、为什么降级，事后复盘就看这一段。"""
 
 
 class _QaIssueRaw(BaseModel):

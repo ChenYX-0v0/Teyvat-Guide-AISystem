@@ -10,7 +10,8 @@
 | --- | --- |
 | `intent` 不在枚举里 | 降级 `help` |
 | `domain_create` 没给 `domainName` | 降级 `help`，reply 改为追问领域名 |
-| `source_create` 没给合法 `sourceUrl` | 降级 `help`，reply 改为追问链接 |
+| `source_create` 既没 `sourceUrl` 也没 `sourceName` | 降级 `help`，reply 改为追问源名 |
+| `source_create` 只有名字没链接 | 放行，`slots.needsUrl=true`，由 A 联网找地址并校验 |
 | `brief_lookup` 既没日期也没关键词 | 降级 `today`（能直接给今天的稿子） |
 | `news_check` 没给 `newsQuery` | 用整句原文兜底 |
 
@@ -21,29 +22,29 @@
 from __future__ import annotations
 
 import time
+from collections.abc import AsyncIterator
 from typing import Any
 
 from langchain_core.messages import HumanMessage, SystemMessage
+from pydantic import ValidationError
 
 from app.chains.assembly import SCENE_ROUTE, build_user_block, dynamic_budget, load_scene
 from app.core.logger import get_logger
 from app.core.metrics import record_completion
 from app.core.settings import Settings
 from app.llm.deepseek import build_llm
+from app.llm.invoke import usage_from_raw
 from app.llm.profiles import with_thinking
-from app.llm.structured import generate_json
+from app.llm.structured import StructuredOutputError, generate_json, parse_json_object
 from app.llm.thinking import ReasoningChat
+from app.schemas.news import TokenUsage
 from app.schemas.router import INTENTS, RouteData, RouteModelOutput, RouteRequest
 from app.store.prompt_store import PromptStoreService
 
 _log = get_logger()
 
 _ASK_DOMAIN = "可以，告诉我领域叫什么、想关注什么方面，我来建。"
-_ASK_URL = "可以，把这个源的 RSS 链接发我，顺便说一句挂在哪个领域下。"
-_ASK_WHAT = (
-    "我暂时只会做简报相关的活：抓素材出稿、重新成稿、查历史、"
-    "加领域、加信息源、核实现有素材。"
-)
+_ASK_URL = "可以，说一下要加哪个源（有 RSS 链接就直接给我），我来加。"
 
 # 思考内容要直接给人看，不约束的话常混进整段英文推理
 _THINKING_LANGUAGE = (
@@ -57,6 +58,11 @@ def _render_context(req: RouteRequest) -> str:
     if ctx is None:
         return "\n".join(lines)
 
+    if ctx.history:
+        lines.append("本轮之前聊过的几句（由旧到新，只用来理解「那个」「刚才那份」）：")
+        for turn in ctx.history[-8:]:
+            who = "用户" if turn.role == "user" else "助手"
+            lines.append(f"- {who}：{turn.content.strip()[:300]}")
     if ctx.today:
         lines.append(f"今天是：{ctx.today}")
     if ctx.domains:
@@ -65,6 +71,10 @@ def _render_context(req: RouteRequest) -> str:
         lines.append(f"最近草稿日期：{', '.join(ctx.briefDates[:10])}")
     if ctx.articleCount is not None:
         lines.append(f"素材库现有文章数：{ctx.articleCount}")
+    if not ctx.webEnabled:
+        # 只在关掉时写一行：这个开关默认开，写进常态上下文只会白占 token，
+        # 还会让前缀缓存每次都差一点
+        lines.append("联网检索：用户已关闭（只能查素材库，别说「我去联网」）")
     return "\n".join(lines)
 
 
@@ -79,7 +89,8 @@ def _apply_rules(req: RouteRequest, out: RouteModelOutput) -> tuple[str, dict, s
 
     if intent not in INTENTS:
         _log.info("route.intent_invalid", intent=intent or "(empty)")
-        return "help", {}, reply or _ASK_WHAT
+        # 不再补一句固定话术：reply 空着交给 A 的 /v1/reply 按事实组织
+        return "help", {}, reply
 
     slots: dict = {}
     if intent == "domain_create":
@@ -92,11 +103,18 @@ def _apply_rules(req: RouteRequest, out: RouteModelOutput) -> tuple[str, dict, s
 
     elif intent == "source_create":
         url = (out.sourceUrl or "").strip()
+        name = (out.sourceName or "").strip()
         if not _is_url(url):
-            return "help", {}, _ASK_URL
-        slots["url"] = url[:512]
-        if out.sourceName:
-            slots["name"] = out.sourceName.strip()[:64]
+            # 只说了「加个量子位」没给链接：不追问，交给 A 联网找地址并校验，
+            # 所以这里必须把 name 带上；连名字都没有才轮到追问。
+            if not name:
+                return "help", {}, _ASK_URL
+            slots["name"] = name[:64]
+            slots["needsUrl"] = True
+        else:
+            slots["url"] = url[:512]
+            if name:
+                slots["name"] = name[:64]
         if out.sourceDomain:
             slots["domain"] = out.sourceDomain.strip()[:32]
 
@@ -129,7 +147,12 @@ async def run_route(
         system_text = f"{system_text}\n\n{_THINKING_LANGUAGE}"
 
     # 开思考时换直连适配器：langchain 会把 reasoning_content 丢掉，拿不到推理过程
-    llm = ReasoningChat(settings, profile) if req.thinking else build_llm(settings, profile)
+    # req.model 是前端模型选择器选的那一项；空串回落到部署默认主备
+    llm = (
+        ReasoningChat(settings, profile, target=req.model)
+        if req.thinking
+        else build_llm(settings, profile, target=req.model)
+    )
     started = time.perf_counter()
     capture: dict[str, Any] = {}
     output, usage, _ = await generate_json(
@@ -157,7 +180,7 @@ async def run_route(
 
     return RouteData(
         intent=intent,
-        reply=reply or _ASK_WHAT,
+        reply=reply,
         slots=slots,
         confidence=float(output.confidence or 0.0),
         tokens=usage,
@@ -165,3 +188,81 @@ async def run_route(
         model=llm.model_name,
         reasoning=str(capture.get("reasoning") or ""),
     )
+
+
+async def run_route_stream(
+    settings: Settings, store: PromptStoreService, req: RouteRequest
+) -> AsyncIterator[dict[str, Any]]:
+    """`/v1/route/stream`：思考过程边生成边下发，JSON 一个字符都不外泄。
+
+    两种模式：
+    - `thinking=false`：不起流，直接跑一次普通 route 再发 `result`。开了流却没内容
+      可流，只会多一次 SSE 建连；
+    - `thinking=true`：上游开思考，`reasoning` 增量直接转发；正文是那段 JSON，
+      **攒着不转发**——把半截 JSON 显示给用户是最糟的体验。
+
+    最终 `result` 帧里的 `reasoning` 固定为空串：内容已经逐块发过了，
+    再带一遍前端会重复拼接。
+    """
+    if not req.thinking:
+        data = await run_route(settings, store, req)
+        yield {"type": "result", "data": data.model_dump()}
+        return
+
+    system_text = f"{await load_scene(store, SCENE_ROUTE)}\n\n{_THINKING_LANGUAGE}"
+    user_text = build_user_block(
+        [_render_context(req)], budget_tokens=dynamic_budget(settings)
+    )
+    llm = ReasoningChat(
+        settings, with_thinking("route", thinking=True), target=req.model
+    )
+
+    started = time.perf_counter()
+    content: list[str] = []
+    usage = TokenUsage()
+
+    async for event in llm.astream(
+        [SystemMessage(content=system_text), HumanMessage(content=user_text)]
+    ):
+        kind = event.get("type")
+        if kind == "reasoning":
+            yield {"type": "reasoning", "text": event.get("text") or ""}
+        elif kind == "content":
+            content.append(str(event.get("text") or ""))
+        elif kind == "usage":
+            usage = usage_from_raw(event.get("data"))
+
+    raw = "".join(content)
+    try:
+        output = RouteModelOutput.model_validate(parse_json_object(raw))
+    except (ValueError, ValidationError) as exc:
+        _log.warning("route.stream_invalid_output", error=str(exc)[:200])
+        raise StructuredOutputError(
+            f"模型输出不是合法的路由 JSON（route/stream）：{str(exc)[:200]}", raw
+        ) from exc
+
+    intent, slots, reply = _apply_rules(req, output)
+    elapsed_ms = int((time.perf_counter() - started) * 1000)
+    record_completion(usage.cached)
+    _log.info(
+        "route.stream_completed",
+        intent=intent,
+        slots=list(slots),
+        confidence=output.confidence,
+        tokens_cached=usage.cached,
+        elapsed_ms=elapsed_ms,
+    )
+
+    yield {
+        "type": "result",
+        "data": RouteData(
+            intent=intent,
+            reply=reply,
+            slots=slots,
+            confidence=float(output.confidence or 0.0),
+            tokens=usage,
+            elapsedMs=elapsed_ms,
+            model=llm.model_name,
+            reasoning="",
+        ).model_dump(),
+    }

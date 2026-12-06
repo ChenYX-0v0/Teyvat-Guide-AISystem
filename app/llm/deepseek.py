@@ -1,11 +1,13 @@
-"""DeepSeek 客户端工厂。
+"""聊天客户端工厂（千问 + DeepSeek 双活）。
 
-用 `langchain-openai` 的 `ChatOpenAI` 指向 DeepSeek 的 OpenAI 兼容端点：
-- 新模型 `deepseek-flash` 发布即支持（不需要等 langchain-deepseek 跟进）；
-- `extra_body` 可透传 `thinking` 等专有参数；
+用 `langchain-openai` 的 `ChatOpenAI` 指向 OpenAI 兼容端点：
+- 新模型发布即支持（不需要等 langchain-deepseek 跟进）；
+- `extra_body` 可透传 `thinking` / `enable_thinking` 等专有参数；
 - `stream_usage=True` 对应 `stream_options.include_usage`（流式拿 token 统计必需）。
 
-若将来需要 Anthropic 格式或 Responses API，只改本文件，业务层无感。
+**双供应商**：`build_llm` 不再只认一个 base_url，而是按 `LLM_PRIMARY`/`LLM_FALLBACK`
+把各家的客户端排成一条链，返回 `FailoverChat` —— 主不可用时自动落到备用，
+调用方（各 chain）的写法一行都不用改。端点解析见 `app/llm/providers.py`。
 """
 
 import inspect
@@ -14,8 +16,13 @@ from functools import lru_cache
 
 from langchain_openai import ChatOpenAI
 
+from app.core.logger import get_logger
 from app.core.settings import Settings
+from app.llm.failover import FailoverChat
 from app.llm.profiles import Profile, get_profile
+from app.llm.providers import require_chain
+
+_log = get_logger()
 
 # ChatOpenAI 构造函数参数随版本变化，构造前先按签名过滤，避免版本不兼容直接崩。
 _CANDIDATE_KWARGS = (
@@ -34,30 +41,14 @@ _CANDIDATE_KWARGS = (
 _CORE_KEYS = ("model", "api_key", "base_url")
 
 
-def resolve_provider_style(settings: Settings) -> str:
-    """决定「思考开关」用哪种参数形态。
+def thinking_extra(profile: Profile, style: str) -> dict:
+    """按供应商风格构造 extra_body；不支持的风格返回空 dict（不传该参数）。
 
     DeepSeek：`thinking: {type, reasoning_effort}`；
     Qwen（阿里云 MaaS / DashScope 兼容模式）：`enable_thinking: bool`。
-    发错形态会被上游 400 或静默忽略，所以必须显式区分。
+    发错形态会被上游 400 或静默忽略，所以 `style` 由 `Provider` 显式带出来，
+    不再按 base_url 猜 —— 双供应商下猜错会把参数发给另一家。
     """
-    style = (settings.llm_provider_style or "auto").strip().lower()
-    if style and style != "auto":
-        return style
-
-    host = (settings.deepseek_base_url or "").lower()
-    model = (settings.llm_model or "").lower()
-    if any(key in host for key in ("dashscope", "qianwen", "maas")):
-        return "qwen"
-    if model.startswith("qwen"):
-        return "qwen"
-    if "deepseek" in host or model.startswith("deepseek"):
-        return "deepseek"
-    return "none"
-
-
-def thinking_extra(profile: Profile, style: str) -> dict:
-    """按供应商风格构造 extra_body；不支持的风格返回空 dict（不传该参数）。"""
     if style == "deepseek":
         return {"thinking": profile.thinking_param}
     if style == "qwen":
@@ -104,6 +95,7 @@ def _filter_supported(kwargs: dict) -> tuple[dict, list[str]]:
 
 @lru_cache(maxsize=64)
 def _build_cached(
+    provider_name: str,
     model: str,
     profile_name: str,
     temperature: float | None,
@@ -144,7 +136,9 @@ def _build_cached(
     if dropped:  # pragma: no cover
         from app.core.logger import get_logger
 
-        get_logger().warning("llm.unsupported_kwargs", dropped=dropped, model=model)
+        get_logger().warning(
+            "llm.unsupported_kwargs", dropped=dropped, model=model, provider=provider_name
+        )
 
     return ChatOpenAI(**supported)
 
@@ -157,31 +151,50 @@ def build_llm(
     temperature: float | None = None,
     max_tokens: int | None = None,
     streaming: bool = False,
-) -> ChatOpenAI:
-    """按档位构造 LLM 客户端。
+    target: str = "",
+) -> FailoverChat:
+    """按档位构造 LLM 客户端，返回**主备链**（主挂了自动切备用）。
 
     调用方可覆盖 model / temperature / maxTokens（对应请求的 options 字段），
     但**不能**越过档位去改 thinking 行为——这是避免误用的刻意设计。
+    `model=None` 时各路用自己 provider 配的模型名，所以千问与 DeepSeek 可以各跑各的型号。
+
+    `target` 是用户在对话里显式选的那一项，形如 `qianwen:qwen3.8-max`：
+    它只决定「先用谁、用哪个型号」，其余端点照样留在链上做容灾。
     """
     resolved_temperature = profile.temperature if temperature is None else temperature
     if profile.thinking and temperature is not None:
         # 思考模式下 temperature 无效，明确丢弃，避免使用者误以为生效
-        from app.core.logger import get_logger
-
-        get_logger().info("llm.temperature_ignored_in_thinking_mode", profile=profile.name)
+        _log.info("llm.temperature_ignored_in_thinking_mode", profile=profile.name)
         resolved_temperature = None
 
-    return _build_cached(
-        model or settings.llm_model,
-        profile.name,
-        resolved_temperature,
-        max_tokens or profile.max_tokens,
-        streaming,
-        settings.deepseek_base_url,
-        settings.deepseek_api_key,
-        settings.llm_timeout_seconds,
-        settings.llm_max_retries,
-        resolve_provider_style(settings),
-        profile.thinking,
-        profile.reasoning_effort,
-    )
+    chain = require_chain(settings, prefer=target)
+    candidates = [
+        (
+            provider,
+            _build_cached(
+                provider.name,
+                model or provider.model,
+                profile.name,
+                resolved_temperature,
+                max_tokens or profile.max_tokens,
+                streaming,
+                provider.base_url,
+                provider.api_key,
+                settings.llm_timeout_seconds,
+                settings.llm_max_retries,
+                provider.style,
+                profile.thinking,
+                profile.reasoning_effort,
+            ),
+        )
+        for provider in chain
+    ]
+    if len(candidates) > 1:
+        _log.info(
+            "llm.chain_ready",
+            scene=f"chat:{profile.name}",
+            primary=chain[0].name,
+            fallback=chain[1].name,
+        )
+    return FailoverChat(candidates, label=f"chat:{profile.name}")
